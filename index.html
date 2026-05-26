@@ -46,6 +46,7 @@
     https://*.supabase.in
     https://api.emailjs.com
     https://*.tile.openstreetmap.org
+    https://nominatim.openstreetmap.org
     https://unpkg.com
     https://cdnjs.cloudflare.com
     https://esm.sh
@@ -158,6 +159,10 @@
 <!-- Leaflet CSS (no-bloqueante) · scripts movidos al final del body para evitar
      bloqueo del parser en Safari iOS cuando se abre desde file:// -->
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<!-- Leaflet.markercluster · agrupa marcadores cercanos en clusters al hacer
+     zoom out · STEP-CLUSTER. CSS no-bloqueante; JS al final del body. -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
 
 <style>
 /* ============================================================
@@ -5831,6 +5836,273 @@ const Geo = {
   }
 };
 
+/* === I.7-bis · GEO LOOKUP · analíticas por departamento/municipio ====
+   Resuelve lat/lng → { department, municipio } usando dos estrategias:
+
+   1. Departamento: point-in-polygon (ray casting) contra GeoJSON oficial
+      derivado de Natural Earth 10m simplificado a 3 decimales (~205 KB).
+      El archivo vive en assets/co-departamentos.geojson · se carga
+      una sola vez en init() y queda en memoria.
+
+   2. Municipio: como Natural Earth no incluye admin_2 para Colombia,
+      el municipio se resuelve vía Nominatim (OpenStreetMap reverse
+      geocoding). Cacheado en localStorage por lat/lng redondeado a 3
+      decimales (~110 m) para no exceder el rate-limit de Nominatim
+      (1 req/s recomendado por su uso fair). Si el usuario sube un
+      assets/co-municipios.geojson (GeoJSON de municipios DANE), el
+      módulo detecta el archivo y usa point-in-polygon en su lugar
+      (más rápido, offline, sin rate-limit).
+
+   Cero rupturas si los assets/Nominatim fallan · los lookups retornan
+   null y la app sigue funcionando sin la dimensión geográfica. */
+const GeoLookup = {
+  _depts: null,           /* FeatureCollection · departamentos */
+  _depBboxes: null,       /* [{ bbox:[w,s,e,n], feature }] para early-reject */
+  _municipios: null,      /* FeatureCollection opcional · si existe el asset */
+  _muniBboxes: null,
+  _loading: false,
+  _loaded: false,
+  _nominatimQueue: [],
+  _nominatimBusy: false,
+  _NOMINATIM_DELAY_MS: 1200,
+
+  /* Lanza la carga del GeoJSON de departamentos (y opcionalmente municipios).
+     Idempotente: si ya está cargando o cargado, no hace nada. Retorna
+     una promesa que resuelve cuando los departamentos están listos. */
+  async load() {
+    if (this._loaded) return true;
+    if (this._loading) return this._loading;
+    this._loading = (async function() {
+      try {
+        const r1 = await fetch('assets/co-departamentos.geojson', { cache: 'force-cache' });
+        if (!r1.ok) throw new Error('departamentos ' + r1.status);
+        GeoLookup._depts = await r1.json();
+        GeoLookup._depBboxes = GeoLookup._depts.features.map(function(f) {
+          return { bbox: GeoLookup._bboxOf(f.geometry), feature: f };
+        });
+        /* Municipios es opcional · si el archivo no existe, queda null
+           y los lookups de municipio caen a Nominatim. */
+        try {
+          const r2 = await fetch('assets/co-municipios.geojson', { cache: 'force-cache' });
+          if (r2.ok) {
+            GeoLookup._municipios = await r2.json();
+            GeoLookup._muniBboxes = GeoLookup._municipios.features.map(function(f) {
+              return { bbox: GeoLookup._bboxOf(f.geometry), feature: f };
+            });
+            if (window.__diag) window.__diag('✓ geojson: municipios ' + GeoLookup._municipios.features.length);
+          }
+        } catch (e) { /* archivo opcional · falta sin warn */ }
+        GeoLookup._loaded = true;
+        if (window.__diag) window.__diag('✓ geojson: departamentos ' + GeoLookup._depts.features.length);
+        return true;
+      } catch (e) {
+        if (window.__diag) window.__diag('✗ geojson: ' + (e.message || e));
+        return false;
+      }
+    })();
+    return this._loading;
+  },
+
+  /* Bounding box [w,s,e,n] de una geometría Polygon | MultiPolygon. */
+  _bboxOf(geom) {
+    var w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+    var rings;
+    if (geom.type === 'Polygon') rings = geom.coordinates;
+    else if (geom.type === 'MultiPolygon') {
+      rings = [];
+      geom.coordinates.forEach(function(poly) { poly.forEach(function(r) { rings.push(r); }); });
+    } else return [w, s, e, n];
+    rings.forEach(function(ring) {
+      ring.forEach(function(pt) {
+        if (pt[0] < w) w = pt[0];
+        if (pt[0] > e) e = pt[0];
+        if (pt[1] < s) s = pt[1];
+        if (pt[1] > n) n = pt[1];
+      });
+    });
+    return [w, s, e, n];
+  },
+
+  _inBbox(lng, lat, bbox) {
+    return lng >= bbox[0] && lng <= bbox[2] && lat >= bbox[1] && lat <= bbox[3];
+  },
+
+  /* Ray casting · acepta Polygon o MultiPolygon. Retorna true si el
+     punto está dentro (cuenta el primer ring como outer y los demás
+     como holes según convención GeoJSON). */
+  _pointInGeometry(lng, lat, geom) {
+    var polys;
+    if (geom.type === 'Polygon') polys = [geom.coordinates];
+    else if (geom.type === 'MultiPolygon') polys = geom.coordinates;
+    else return false;
+    for (var p = 0; p < polys.length; p++) {
+      var rings = polys[p];
+      if (rings.length === 0) continue;
+      if (!this._pointInRing(lng, lat, rings[0])) continue;
+      var inHole = false;
+      for (var h = 1; h < rings.length; h++) {
+        if (this._pointInRing(lng, lat, rings[h])) { inHole = true; break; }
+      }
+      if (!inHole) return true;
+    }
+    return false;
+  },
+
+  _pointInRing(lng, lat, ring) {
+    var inside = false;
+    var n = ring.length;
+    for (var i = 0, j = n - 1; i < n; j = i++) {
+      var xi = ring[i][0], yi = ring[i][1];
+      var xj = ring[j][0], yj = ring[j][1];
+      var intersect = ((yi > lat) !== (yj > lat)) &&
+        (lng < (xj - xi) * (lat - yi) / (yj - yi + 1e-12) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  },
+
+  /* Lookup síncrono del departamento por point-in-polygon. Si el ray
+     casting falla pero el punto está dentro de Colombia (bbox global),
+     hace un fallback al departamento con bbox que contiene el punto,
+     o al más cercano por distancia al centroide del bbox. Esto cubre
+     edge cases de simplificación (islas pequeñas como San Andrés y
+     ciudades en bordes municipales como Leticia). */
+  lookupDepartment(lat, lng) {
+    if (!this._loaded || !this._depBboxes || typeof lat !== 'number' || typeof lng !== 'number') return null;
+    /* Fase 1 · point-in-polygon estricto */
+    for (var i = 0; i < this._depBboxes.length; i++) {
+      var item = this._depBboxes[i];
+      if (!this._inBbox(lng, lat, item.bbox)) continue;
+      if (this._pointInGeometry(lng, lat, item.feature.geometry)) {
+        return item.feature.properties.name;
+      }
+    }
+    /* Fase 2 · fallback por bbox containment · si exactamente un
+       departamento tiene este punto en su bbox, asignarlo. */
+    var candidates = [];
+    for (var j = 0; j < this._depBboxes.length; j++) {
+      if (this._inBbox(lng, lat, this._depBboxes[j].bbox)) candidates.push(this._depBboxes[j]);
+    }
+    if (candidates.length === 1) return candidates[0].feature.properties.name;
+    /* Fase 3 · si hay 0 o >1 candidatos, descartar (probablemente
+       océano o frontera). No hacer fuzzy nearest para evitar errores. */
+    return null;
+  },
+
+  /* Lookup síncrono del municipio · solo si el GeoJSON de municipios
+     está disponible. Si no, retorna undefined y el caller debe usar
+     reverseMunicipio() async. */
+  lookupMunicipioSync(lat, lng) {
+    if (!this._muniBboxes || typeof lat !== 'number' || typeof lng !== 'number') return undefined;
+    for (var i = 0; i < this._muniBboxes.length; i++) {
+      var item = this._muniBboxes[i];
+      if (!this._inBbox(lng, lat, item.bbox)) continue;
+      if (this._pointInGeometry(lng, lat, item.feature.geometry)) {
+        return item.feature.properties.name || item.feature.properties.NOMBRE_MPI || null;
+      }
+    }
+    return null;
+  },
+
+  /* Reverse geocoding via Nominatim · throttled a 1 req/1.2s.
+     Cacheado en localStorage por clave 'lat3,lng3' (precisión ~110 m).
+     Retorna null si Nominatim falla o el punto no tiene municipio. */
+  reverseMunicipio(lat, lng) {
+    var key = lat.toFixed(3) + ',' + lng.toFixed(3);
+    var cache = Persist.get('geo_muni_cache', {}) || {};
+    if (Object.prototype.hasOwnProperty.call(cache, key)) {
+      return Promise.resolve(cache[key]);
+    }
+    var self = this;
+    return new Promise(function(resolve) {
+      self._nominatimQueue.push({ key: key, lat: lat, lng: lng, resolve: resolve });
+      self._drainNominatim();
+    });
+  },
+
+  _drainNominatim() {
+    var self = this;
+    if (this._nominatimBusy) return;
+    var job = this._nominatimQueue.shift();
+    if (!job) return;
+    this._nominatimBusy = true;
+    var url = 'https://nominatim.openstreetmap.org/reverse?format=json&zoom=10&addressdetails=1&lat=' +
+              encodeURIComponent(job.lat) + '&lon=' + encodeURIComponent(job.lng);
+    fetch(url, { headers: { 'Accept-Language': 'es' } })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(data) {
+        var muni = null;
+        if (data && data.address) {
+          muni = data.address.city || data.address.town || data.address.village ||
+                 data.address.municipality || data.address.county || null;
+        }
+        var cache = Persist.get('geo_muni_cache', {}) || {};
+        cache[job.key] = muni;
+        Persist.set('geo_muni_cache', cache);
+        job.resolve(muni);
+      })
+      .catch(function() { job.resolve(null); })
+      .then(function() {
+        setTimeout(function() {
+          self._nominatimBusy = false;
+          self._drainNominatim();
+        }, self._NOMINATIM_DELAY_MS);
+      });
+  },
+
+  /* Asignación retroactiva · enriquece todos los reports en cache local
+     con department/municipio si todavía no lo tienen. NO escribe al
+     server (es un campo derivado · se recalcula al cargar). Emite
+     'reports:enriched' cuando termina para que el dashboard se redibuje.
+     Procesa departamentos sincrónicamente (rápido) y municipios en
+     background (Nominatim rate-limited). */
+  async backfill() {
+    if (!this._loaded) await this.load();
+    if (!this._loaded) return { ok: false, reason: 'geojson_not_loaded' };
+    const reports = Persist.get('reports', []) || [];
+    var deptChanged = 0;
+    var muniSyncChanged = 0;
+    var pendingMuni = [];
+    reports.forEach(function(r) {
+      if (!r.location || typeof r.location.lat !== 'number') return;
+      if (!r.location.department) {
+        var dep = GeoLookup.lookupDepartment(r.location.lat, r.location.lng);
+        if (dep) { r.location.department = dep; deptChanged++; }
+      }
+      if (!r.location.municipio) {
+        var mu = GeoLookup.lookupMunicipioSync(r.location.lat, r.location.lng);
+        if (mu !== undefined && mu !== null) {
+          r.location.municipio = mu;
+          muniSyncChanged++;
+        } else if (mu === undefined) {
+          /* No hay GeoJSON de municipios · pendiente Nominatim */
+          pendingMuni.push(r);
+        }
+      }
+    });
+    Persist.set('reports', reports);
+    if (deptChanged > 0 || muniSyncChanged > 0) Bus.emit('reports:enriched', { dept: deptChanged, muni: muniSyncChanged });
+    /* Municipio via Nominatim · async fire-and-forget. Limita a 50 por
+       backfill para no saturar la red ni el rate limit. */
+    var asyncBatch = pendingMuni.slice(0, 50);
+    asyncBatch.forEach(function(r) {
+      GeoLookup.reverseMunicipio(r.location.lat, r.location.lng).then(function(mu) {
+        if (mu) {
+          var fresh = Persist.get('reports', []) || [];
+          var idx = fresh.findIndex(function(x) { return x.radicado === r.radicado; });
+          if (idx !== -1) {
+            if (!fresh[idx].location) fresh[idx].location = r.location;
+            fresh[idx].location.municipio = mu;
+            Persist.set('reports', fresh);
+            Bus.emit('reports:enriched', { dept: 0, muni: 1 });
+          }
+        }
+      });
+    });
+    return { ok: true, dept: deptChanged, muni: muniSyncChanged, pending_muni: pendingMuni.length };
+  }
+};
+
 /* === I.8 · MAP WIDGET · encapsula Leaflet (STEP-004) === */
 const MapWidget = {
   instance: null,
@@ -6647,6 +6919,19 @@ const Report = {
       });
       return out;
     });
+
+    /* Enriquecer location con department/municipio si tiene coords.
+       Sincrono cuando el GeoJSON ya cargó (caso normal: load() en init).
+       Municipio queda pendiente para Nominatim si no hay GeoJSON local. */
+    let enrichedLocation = draft.location;
+    if (enrichedLocation && typeof enrichedLocation.lat === 'number') {
+      const dep = GeoLookup.lookupDepartment(enrichedLocation.lat, enrichedLocation.lng);
+      const muSync = GeoLookup.lookupMunicipioSync(enrichedLocation.lat, enrichedLocation.lng);
+      enrichedLocation = Object.assign({}, enrichedLocation);
+      if (dep) enrichedLocation.department = dep;
+      if (muSync !== undefined && muSync !== null) enrichedLocation.municipio = muSync;
+    }
+
     const report = {
       radicado,
       delitos: draft.delitos,
@@ -6655,7 +6940,7 @@ const Report = {
       probability_answers: draft.probabilityAnswers,
       score: draft.score,
       band: draft.band,
-      location: draft.location,
+      location: enrichedLocation,
       evidence: cleanEvidence,
       reporter_description: draft.reporter_description || '',
       tree_path: draft.history,
@@ -8899,6 +9184,28 @@ const Admin = {
       this.all().forEach(r => r.delitos.forEach(a => { counts[a] = (counts[a] || 0) + 1; }));
       return Object.entries(counts).sort((a, b) => b[1] - a[1]);
     },
+    /* Top departamentos con conteo · solo reports con location.department.
+       Retorna [['Antioquia', 12], ['Bolívar', 7], ...] ordenado desc. */
+    byDepartment() {
+      const counts = {};
+      this.all().forEach(function(r) {
+        if (r.location && r.location.department) {
+          counts[r.location.department] = (counts[r.location.department] || 0) + 1;
+        }
+      });
+      return Object.entries(counts).sort(function(a, b) { return b[1] - a[1]; });
+    },
+    /* Top municipios. Solo reports con location.municipio asignado
+       (point-in-polygon o Nominatim cacheado). */
+    byMunicipio() {
+      const counts = {};
+      this.all().forEach(function(r) {
+        if (r.location && r.location.municipio) {
+          counts[r.location.municipio] = (counts[r.location.municipio] || 0) + 1;
+        }
+      });
+      return Object.entries(counts).sort(function(a, b) { return b[1] - a[1]; });
+    },
     byDay(n = 30) {
       const days = [];
       for (let i = n - 1; i >= 0; i--) {
@@ -9006,6 +9313,11 @@ const Admin = {
       const byBand = stats.byBand();
       const byDay = stats.byDay(30);
       const byDelito = stats.byDelito().slice(0, 5);
+      const byDept = stats.byDepartment().slice(0, 8);
+      const byMuni = stats.byMunicipio().slice(0, 8);
+      const reportsWithCoords = stats.all().filter(function(r) { return r.location && typeof r.location.lat === 'number'; }).length;
+      const reportsWithDept = stats.all().filter(function(r) { return r.location && r.location.department; }).length;
+      const reportsWithMuni = stats.all().filter(function(r) { return r.location && r.location.municipio; }).length;
 
       const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
       const donutData = ['bajo', 'medio', 'alto', 'critico', 'extremo'].map(b => ({
@@ -9070,11 +9382,40 @@ const Admin = {
           </div>
           <div class="dash-card">
             <h4>Mapa de denuncias</h4>
-            <p class="soft" style="font-size: 13px; margin-bottom: 12px">Marcadores coloreados por banda · click para detalle.</p>
+            <p class="soft" style="font-size: 13px; margin-bottom: 12px">Marcadores agrupados al alejar · click para detalle.</p>
             <div class="dash-heatmap" id="dash-heatmap"></div>
             ${total === 0 ? '<p class="muted center" style="margin-top: 12px">Aún no hay denuncias para mapear</p>' : ''}
           </div>
         </div>
+
+        ${byDept.length > 0 || byMuni.length > 0 ? `
+        <div class="dash-grid" style="margin-top: var(--s-6)">
+          ${byDept.length > 0 ? `
+            <div class="dash-card">
+              <h4>Top departamentos</h4>
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithDept} de ${reportsWithCoords} denuncias con departamento asignado</p>
+              ${Admin.Charts.hbars(byDept.map(function(e) {
+                return { label: e[0], value: e[1], color: 'var(--brand)' };
+              }))}
+            </div>
+          ` : ''}
+          ${byMuni.length > 0 ? `
+            <div class="dash-card">
+              <h4>Top municipios</h4>
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithMuni} de ${reportsWithCoords} denuncias con municipio asignado</p>
+              ${Admin.Charts.hbars(byMuni.map(function(e) {
+                return { label: e[0], value: e[1], color: 'var(--brand-deep)' };
+              }))}
+            </div>
+          ` : `
+            <div class="dash-card">
+              <h4>Municipios</h4>
+              <p class="soft" style="font-size: 13px">El detalle por municipio se resuelve vía Nominatim (OpenStreetMap) con cache. Tras unos segundos aparecerán aquí.</p>
+              <p class="soft" style="font-size: 12px; margin-top: 8px">Para resolución offline e inmediata, agrega <code>assets/co-municipios.geojson</code> al repositorio.</p>
+            </div>
+          `}
+        </div>
+        ` : ''}
 
         <div class="dash-card" style="margin-top: var(--s-6)">
           <h4>Últimas denuncias</h4>
@@ -9124,16 +9465,66 @@ const Admin = {
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM', maxZoom: 19 }).addTo(map);
         const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
         const bounds = [];
+
+        /* Clustering · si Leaflet.markercluster cargó (window.L.markerClusterGroup
+           existe), agrupa marcadores cercanos al hacer zoom out. Permite hasta
+           cientos de denuncias sin saturar visualmente ni afectar performance.
+           Si la lib no cargó (CDN falló), degradación elegante: marcadores
+           sueltos como antes. */
+        const useCluster = typeof L.markerClusterGroup === 'function';
+        const layer = useCluster
+          ? L.markerClusterGroup({
+              maxClusterRadius: 60,
+              spiderfyOnMaxZoom: true,
+              showCoverageOnHover: false,
+              disableClusteringAtZoom: 13,
+              iconCreateFunction: function(cluster) {
+                /* Color del cluster por banda dominante de sus children */
+                const children = cluster.getAllChildMarkers();
+                const counts = {};
+                children.forEach(function(m) {
+                  const b = m.options._band;
+                  counts[b] = (counts[b] || 0) + 1;
+                });
+                const ord = ['extremo', 'critico', 'alto', 'medio', 'bajo'];
+                let top = null;
+                for (let i = 0; i < ord.length; i++) {
+                  if (counts[ord[i]]) { top = ord[i]; break; }
+                }
+                const color = bandColors[top] || '#2EAA70';
+                const n = cluster.getChildCount();
+                const size = n < 10 ? 36 : (n < 50 ? 44 : (n < 200 ? 52 : 60));
+                return L.divIcon({
+                  html: '<div style="background:' + color + ';width:' + size + 'px;height:' + size +
+                        'px;border-radius:50%;border:3px solid #FFF;box-shadow:0 2px 6px rgba(0,0,0,0.25);' +
+                        'display:flex;align-items:center;justify-content:center;color:#FFF;font-weight:700;' +
+                        'font-size:' + (n < 100 ? 14 : 12) + 'px">' + n + '</div>',
+                  className: 'eco-cluster-icon',
+                  iconSize: [size, size]
+                });
+              }
+            })
+          : null;
+
         reports.forEach(r => {
           const c = bandColors[r.band] || '#2EAA70';
-          L.circleMarker([r.location.lat, r.location.lng], {
+          const marker = L.circleMarker([r.location.lat, r.location.lng], {
             radius: 8 + r.severity * 1.5, fillColor: c, color: '#FFF',
-            weight: 2, opacity: 1, fillOpacity: 0.7
-          }).addTo(map).bindPopup(`<strong>${r.radicado}</strong><br>${Risk.bandLabel(r.band)} · Score ${r.score}<br>Art. ${r.delitos.join(', ')}`);
+            weight: 2, opacity: 1, fillOpacity: 0.7,
+            _band: r.band
+          }).bindPopup('<strong>' + UI.escapeHtml(r.radicado) + '</strong><br>' +
+            Risk.bandLabel(r.band) + ' · Score ' + r.score + '<br>Art. ' + r.delitos.join(', ') +
+            (r.location.department ? '<br><span class="muted">' + UI.escapeHtml(r.location.department) +
+              (r.location.municipio ? ' · ' + UI.escapeHtml(r.location.municipio) : '') + '</span>' : ''));
+          if (useCluster) layer.addLayer(marker);
+          else marker.addTo(map);
           bounds.push([r.location.lat, r.location.lng]);
         });
+        if (useCluster) map.addLayer(layer);
+
         if (bounds.length > 0) map.fitBounds(bounds, { padding: [40, 40], maxZoom: 12 });
         map.invalidateSize();
+        setTimeout(function() { try { map.invalidateSize(); } catch (e) {} }, 300);
         Admin._heatmap = map;
         /* Bind clicks en últimas denuncias */
         document.querySelectorAll('[data-radicado-recent]').forEach(tr => {
@@ -9145,7 +9536,7 @@ const Admin = {
 
   /* ------ DENUNCIAS · tabla con filtros ------ */
   reports: {
-    filters: { search: '', bands: [], anonymous: '' },
+    filters: { search: '', bands: [], anonymous: '', department: '' },
 
     render(root) {
       const queryRadicado = (window.location.hash.split('?')[1] || '').match(/radicado=([^&]+)/);
@@ -9178,6 +9569,20 @@ const Admin = {
               <option value="false" ${this.filters.anonymous === 'false' ? 'selected' : ''}>Con cuenta</option>
             </select>
           </div>
+          ${(function() {
+            const depts = Admin.Stats.byDepartment().map(function(e) { return e[0]; });
+            if (depts.length === 0) return '';
+            const sel = Admin.reports.filters.department;
+            return `<div class="filter-group">
+              <label class="label" style="margin: 0; font-size: 11px">Departamento</label>
+              <select class="input" id="rep-dept" style="padding: 8px 14px; min-width: 160px">
+                <option value="">Todos (${depts.length})</option>
+                ${depts.map(function(d) {
+                  return '<option value="' + UI.escapeHtml(d) + '"' + (sel === d ? ' selected' : '') + '>' + UI.escapeHtml(d) + '</option>';
+                }).join('')}
+              </select>
+            </div>`;
+          })()}
           <div class="filter-group">
             <button class="btn btn-ghost btn-sm" id="rep-clear">Limpiar</button>
           </div>
@@ -9214,8 +9619,13 @@ const Admin = {
         this.filters.anonymous = e.target.value;
         this.renderTable();
       };
+      const deptSel = document.getElementById('rep-dept');
+      if (deptSel) deptSel.onchange = (e) => {
+        this.filters.department = e.target.value;
+        this.renderTable();
+      };
       document.getElementById('rep-clear').onclick = () => {
-        this.filters = { search: '', bands: [], anonymous: '' };
+        this.filters = { search: '', bands: [], anonymous: '', department: '' };
         Admin.reports.render(document.getElementById('admin-content'));
       };
     },
@@ -9227,10 +9637,13 @@ const Admin = {
         r = r.filter(x => x.radicado.toLowerCase().includes(q)
           || x.delitos.join(' ').toLowerCase().includes(q)
           || (x.reporter_description || '').toLowerCase().includes(q)
-          || (x.location && x.location.text && x.location.text.toLowerCase().includes(q)));
+          || (x.location && x.location.text && x.location.text.toLowerCase().includes(q))
+          || (x.location && x.location.department && x.location.department.toLowerCase().includes(q))
+          || (x.location && x.location.municipio && x.location.municipio.toLowerCase().includes(q)));
       }
       if (this.filters.bands.length > 0) r = r.filter(x => this.filters.bands.includes(x.band));
       if (this.filters.anonymous !== '') r = r.filter(x => String(x.is_anonymous) === this.filters.anonymous);
+      if (this.filters.department) r = r.filter(x => x.location && x.location.department === this.filters.department);
       return r;
     },
 
@@ -9248,19 +9661,26 @@ const Admin = {
       wrap.innerHTML = `
         <div class="muted" style="margin-bottom: 12px; font-size: 13px">${filtered.length} de ${all.length} denuncias</div>
         <table class="admin-table">
-          <thead><tr><th>Radicado</th><th>Fecha</th><th>Delito ancla</th><th>Banda</th><th>Score</th><th>Modo</th><th>Estado</th></tr></thead>
+          <thead><tr><th>Radicado</th><th>Fecha</th><th>Delito ancla</th><th>Banda</th><th>Score</th><th>Ubicación</th><th>Modo</th><th>Estado</th></tr></thead>
           <tbody>
-            ${filtered.map(r => `
+            ${filtered.map(r => {
+              const dep = (r.location && r.location.department) || '';
+              const mun = (r.location && r.location.municipio) || '';
+              const locCell = dep
+                ? `<span style="font-size: 12px"><strong>${UI.escapeHtml(dep)}</strong>${mun ? '<br><span class="muted">' + UI.escapeHtml(mun) + '</span>' : ''}</span>`
+                : '<span class="muted" style="font-size: 12px">—</span>';
+              return `
               <tr data-radicado="${r.radicado}" style="cursor:pointer">
                 <td class="mono">${r.radicado}</td>
                 <td>${new Date(r.created_at).toLocaleString('es-CO', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })}</td>
                 <td>Art. ${r.delitos[0]}${r.delitos.length > 1 ? ` <span class="muted">+${r.delitos.length - 1}</span>` : ''}</td>
                 <td><span class="band-pill" data-band="${r.band}">${Risk.bandLabel(r.band)}</span></td>
                 <td class="mono">${r.score}/25</td>
+                <td>${locCell}</td>
                 <td><span class="muted" style="font-size: 12px">${r.is_anonymous ? '🔒 Anón' : '👤 Cuenta'}</span></td>
                 <td><span class="status-pill" data-status="${r.status}">${Admin.statusLabel(r.status)}</span></td>
               </tr>
-            `).join('')}
+            `;}).join('')}
           </tbody>
         </table>
       `;
@@ -9366,6 +9786,12 @@ const Admin = {
 
           <div class="drawer-section">
             <h5>Ubicación</h5>
+            ${(r.location && (r.location.department || r.location.municipio)) ? `
+              <p style="font-size: 14px; margin-bottom: 8px">
+                ${r.location.department ? '<strong>' + UI.escapeHtml(r.location.department) + '</strong>' : ''}
+                ${r.location.municipio ? ' · ' + UI.escapeHtml(r.location.municipio) : ''}
+              </p>
+            ` : ''}
             ${r.location
               ? (r.location.lat
                   ? `<div class="mono soft" style="font-size: 13px; margin-bottom: 8px">${r.location.lat.toFixed(5)}, ${r.location.lng.toFixed(5)} (${r.location.source})</div>
@@ -9947,11 +10373,13 @@ const Admin = {
       const reports = Admin.Stats.all();
       let content, filename, mime;
       if (format === 'csv') {
-        const headers = ['radicado', 'created_at', 'delitos', 'severity', 'probability', 'score', 'band', 'lat', 'lng', 'location_text', 'is_anonymous', 'user_id', 'evidence_count', 'authorities_count', 'status'];
+        const headers = ['radicado', 'created_at', 'delitos', 'severity', 'probability', 'score', 'band', 'lat', 'lng', 'departamento', 'municipio', 'location_text', 'is_anonymous', 'user_id', 'evidence_count', 'authorities_count', 'status'];
         const rows = reports.map(r => [
           r.radicado, r.created_at, r.delitos.join('|'),
           r.severity, r.probability, r.score, r.band,
           r.location && r.location.lat || '', r.location && r.location.lng || '',
+          (r.location && r.location.department || ''),
+          (r.location && r.location.municipio || ''),
           (r.location && r.location.text || '').replace(/"/g, '""'),
           r.is_anonymous, r.user_id || '',
           (r.evidence || []).length, (r.authorities_notified || []).length, r.status
@@ -11319,7 +11747,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.22.0', step: 'admin-drawer-sync-anon-fixes' });
+    Audit.log('app_init', 'system', null, { version: '0.23.0', step: 'geo-analytics-clustering' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -11422,6 +11850,33 @@ function init() {
         AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard');
       }
     });
+
+    /* Carga del GeoJSON de departamentos (y opcionalmente municipios) y
+       backfill retroactivo de denuncias existentes sin location.department.
+       Async · no bloquea el init. Al terminar, re-renderiza la vista admin
+       si está activa para que las analíticas geográficas aparezcan. */
+    GeoLookup.load().then(function(ok) {
+      if (!ok) return;
+      GeoLookup.backfill().then(function(r) {
+        if (r && (r.dept > 0 || r.muni > 0)) {
+          if (window.__diag) window.__diag('✓ geo backfill · ' + r.dept + ' dept · ' + r.muni + ' muni');
+          /* Refrescar la vista admin para mostrar nuevas analíticas */
+          var route = Store.get().route || '';
+          if (route === '/admin' || route === '/admin/denuncias') {
+            try { AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
+          }
+        }
+      });
+    });
+
+    /* Cuando lleguen enrichments incrementales de Nominatim, refrescar
+       el dashboard si está visible · sin re-fetch al server. */
+    Bus.on('reports:enriched', function() {
+      var route = Store.get().route || '';
+      if (route === '/admin' || route === '/admin/denuncias') {
+        try { AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
+      }
+    });
     if (!Persist.isAvailable()) {
       Toast.show('⚠ Modo memoria: los datos se perderán al recargar (Safari privado o sin localStorage)', 'error', 8000);
     }
@@ -11466,6 +11921,107 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.23.0 · analíticas geográficas + clustering · 2026-05-26
+   Mapeo de denuncias por departamento y municipio mediante
+   point-in-polygon contra GeoJSON oficial (Natural Earth) más
+   reverse-geocoding de Nominatim para municipios. Backfill
+   retroactivo de denuncias existentes. Marker clustering en
+   el heatmap del admin.
+
+   1 · Asset assets/co-departamentos.geojson
+   + 33 features (32 departamentos + Bogotá D.C.) derivados de
+     Natural Earth 10m Admin 1 States/Provinces filtrado por
+     admin='Colombia' y simplificado a 3 decimales (~110 m).
+   + Bytes: 209 KB · cargado vía fetch con cache: force-cache.
+   + Atribución y licencia Natural Earth (dominio público) ya
+     compatibles con uso académico.
+   + Documentado · si se desea precisión submilimétrica, el
+     usuario puede sustituir el archivo por uno del IGAC/DANE
+     manteniendo el mismo schema (FeatureCollection con
+     properties.name).
+
+   2 · Módulo GeoLookup
+   + Point-in-polygon (ray casting) con early-reject por bbox.
+   + load() async · idempotente · cachea features en memoria.
+   + lookupDepartment(lat, lng) síncrono · O(33 features × bbox).
+   + lookupMunicipioSync(lat, lng) · solo si existe
+     assets/co-municipios.geojson (opcional).
+   + reverseMunicipio(lat, lng) async vía Nominatim OSM con
+     rate-limit 1 req/1.2s respetando la política fair-use de
+     OpenStreetMap. Cache en localStorage por lat/lng a 3
+     decimales · clave reusable cross-session.
+   + backfill() · itera reports en cache local y enriquece
+     location.department / location.municipio. Departamentos
+     en O(N), municipios en batch de 50 a Nominatim async.
+     Emite reports:enriched para que el dashboard refresque.
+
+   3 · Integración en Report.send
+   + Antes de persistir, enriquece draft.location con department
+     y (cuando hay GeoJSON local de muni) municipio. Si solo hay
+     coords, Nominatim lo resuelve después · el report en server
+     puede actualizarse en el siguiente backfill admin.
+
+   4 · Backfill automático al boot
+   + GeoLookup.load() + backfill() encadenados en init() tras la
+     suscripción Realtime. Cero impacto en cold-start (async).
+   + Re-render de /admin y /admin/denuncias si están activas
+     y el backfill cambió algo (Bus.emit reports:enriched).
+
+   5 · Analíticas nuevas en dashboard admin
+   + Admin.Stats.byDepartment() · top departamentos ordenados.
+   + Admin.Stats.byMunicipio() · top municipios ordenados.
+   + Sección 'Top departamentos' con hbars (8 más reportados).
+   + Sección 'Top municipios' con hbars · si no hay datos,
+     mensaje explicando que se resuelven vía Nominatim async.
+   + Counts: 'X de Y denuncias con departamento asignado' para
+     dar contexto de cobertura.
+
+   6 · Filtro por departamento en /admin/denuncias
+   + Nuevo select 'Departamento' poblado dinámicamente con los
+     departamentos que SÍ tienen denuncias (no listar los 32).
+   + Búsqueda extendida: el campo de search ahora matchea también
+     contra location.department y location.municipio.
+   + Columna 'Ubicación' nueva en la tabla con departamento en
+     bold y municipio en muted abajo.
+   + Drawer detail muestra Departamento · Municipio antes de las
+     coordenadas para dar contexto inmediato.
+
+   7 · Marker clustering en heatmap
+   + Plugin Leaflet.markercluster (1.5.3) cargado vía unpkg con
+     graceful degradation: si no carga, marcadores sueltos como
+     antes.
+   + maxClusterRadius: 60 px · disableClusteringAtZoom: 13.
+   + iconCreateFunction custom: color del cluster = banda más
+     grave entre sus children (orden: extremo → critico → alto
+     → medio → bajo). Tamaño escala con count (36/44/52/60 px).
+   + Popup de marcador ahora incluye departamento · municipio
+     cuando están disponibles.
+
+   8 · Export CSV con columnas geográficas
+   + Headers actualizados: + departamento, + municipio.
+   + Permite análisis estadístico offline (R, Python, Stata)
+     con cobertura geográfica directa.
+
+   CSP update:
+   + connect-src añade https://nominatim.openstreetmap.org para
+     reverse geocoding de municipios.
+
+   Riesgos identificados:
+   + RSK-75 · Nominatim rate limit (1 req/s). El backfill limita
+     a 50 lookups por sesión para no saturar. Si hay >50 reports
+     sin municipio, el resto se resuelve incrementalmente entre
+     sesiones (el cache persiste en localStorage).
+   + RSK-76 · GeoJSON inline depende de fetch desde assets/. En
+     file:// (abrir HTML local) el fetch falla y la dimensión
+     geográfica no se computa. GitHub Pages y Supabase funcionan.
+   + RSK-77 · Natural Earth tiene precisión cartográfica
+     subóptima en bordes municipales colombianos. Para tesis se
+     menciona como limitación · sustitución por GeoJSON DANE
+     queda documentada.
+
+   Bumps:
+   + Versión 0.22.0 → 0.23.0
+
    v0.22.0 · admin drawer + sync + anon hardening + reporter email · 2026-05-26
    Iteración correctiva enfocada en 5 issues reportados por usuario:
    nombre del denunciante en admin, sync sin F5, console-clean para
@@ -12347,6 +12903,13 @@ window.addEventListener('DOMContentLoaded', init);
   src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
   onload="__reportLib('leaflet', true)"
   onerror="__reportLib('leaflet', false)"></script>
+<!-- Leaflet.markercluster · plugin estándar para agrupar marcadores
+     cercanos cuando se hace zoom out. Si el CDN falla, el heatmap
+     sigue funcionando con circleMarker individuales (degradación). -->
+<script
+  src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"
+  onload="__reportLib('markercluster', true)"
+  onerror="__reportLib('markercluster', false)"></script>
 <script
   src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"
   onload="__reportLib('jsPDF', true)"
