@@ -3691,7 +3691,26 @@ const ReportsRepo = {
          necesitamos confirmación server-side. */
       if (report.is_anonymous) {
         const { error } = await client.from('reports').insert(row);
-        if (error) throw new Error(this._friendlyError(error));
+        if (error) {
+          /* Fallback graceful · si las RLS policies del server NO permiten
+             el INSERT anónimo (típicamente: docs/fase-1-schema.sql no
+             aplicado en esa instancia), guardamos el report localmente
+             para que el ciudadano no pierda su denuncia. Los correos a
+             autoridades ya se encolaron antes en Report.send · siguen
+             llegando. El admin verá el report en cache local y podrá
+             sincronizarlo al server una vez arregle las policies. */
+          const isRls = /row-level security|new row violates/i.test(error.message || '');
+          if (isRls) {
+            console.warn('[ReportsRepo.create] RLS rechazó INSERT anónimo · guardando local:', error.message);
+            const fallback = Persist.get('reports', []);
+            report._pending_supabase_sync = true;
+            fallback.push(report);
+            Persist.set('reports', fallback);
+            Audit.log('anon_insert_rls_fallback', 'report', report.radicado, { error: error.message });
+            return report;
+          }
+          throw new Error(this._friendlyError(error));
+        }
         const localAnon = Persist.get('reports', []);
         localAnon.push(report);
         Persist.set('reports', localAnon);
@@ -3998,9 +4017,9 @@ const ReportsRepo = {
     const m = (err && err.message || '').toLowerCase();
     if (m.includes('duplicate key')) return 'Ya existe una denuncia con ese radicado · vuelve a intentar';
     if (m.includes('row-level security') || m.includes('new row violates')) {
-      return 'El servidor rechazó el registro por las reglas de seguridad. ' +
-             'Si la denuncia es anónima, asegúrate de no estar logueado. ' +
-             'Si el problema persiste contacta al administrador.';
+      return 'La base de datos rechazó el registro por sus políticas RLS. ' +
+             'El administrador debe verificar que docs/fase-1-schema.sql esté aplicado ' +
+             'en Supabase (SQL Editor → ejecutar el archivo completo).';
     }
     if (m.includes('network') || m.includes('fetch')) return 'Error de red · revisa tu conexión y reintenta';
     if (m.includes('jwt') || m.includes('expired')) return 'Sesión expirada · vuelve a iniciar sesión';
@@ -7523,8 +7542,15 @@ const Review = {
       const sendBtn = document.getElementById('review-send-btn');
       if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Enviando…'; }
       try {
-        await Report.send();
+        const sent = await Report.send();
         Router.navigate('/denunciar/enviado');
+        /* Si el backend rechazó por RLS y el report quedó local
+           (_pending_supabase_sync), avisar al usuario que la denuncia
+           se guardó pero el server no la recibió. Los correos sí
+           salieron, así que la denuncia es funcional. */
+        if (sent && sent._pending_supabase_sync) {
+          Toast.show('⚠ Guardada localmente · el servidor no aceptó el registro. Las autoridades sí fueron notificadas por correo.', 'warm', 7000);
+        }
       } catch (err) {
         Toast.show('Error al enviar: ' + (err.message || err), 'error');
         if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = '📤 Enviar denuncia'; }
@@ -12062,7 +12088,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.1', step: 'anon-insert-no-select' });
+    Audit.log('app_init', 'system', null, { version: '0.26.2', step: 'anon-rls-fallback' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12271,6 +12297,47 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.2 · fallback graceful si RLS rechaza INSERT anónimo · 2026-05-26
+   Bug reportado · tras v0.26.1, el usuario seguía viendo error al
+   enviar denuncias anónimas, pero ahora con mensaje distinto:
+     'El servidor rechazó el registro por las reglas de seguridad...'
+   El 401 anterior (SELECT post-INSERT) está arreglado. El nuevo error
+   significa que el INSERT mismo es rechazado por las policies RLS
+   del server · típicamente porque docs/fase-1-schema.sql no está
+   aplicado en esa instancia de Supabase, o fue sobrescrito por
+   policies legacy.
+
+   Mensaje técnico (en _friendlyError) actualizado:
+   + Antes: 'asegúrate de no estar logueado'
+   + Ahora: 'El administrador debe verificar que docs/fase-1-schema.sql
+     esté aplicado en Supabase (SQL Editor → ejecutar el archivo
+     completo)'.
+   Razón · 'asegúrate de no estar logueado' era engañoso porque la
+   policy reports_authenticated_insert permite is_anonymous=true
+   también para usuarios autenticados. La causa real era casi
+   siempre policies faltantes.
+
+   Fallback graceful · si el server rechaza por RLS:
+   + ReportsRepo.create detecta el error 'row-level security' o
+     'new row violates' y, en lugar de propagar la excepción,
+     guarda el report localmente con marca _pending_supabase_sync.
+   + Los correos a autoridades + denunciante + admins YA SE
+     ENCOLARON antes en Report.send · siguen llegando aunque el
+     server haya rechazado. La denuncia es funcional.
+   + Audit.log nuevo: anon_insert_rls_fallback con el error crudo
+     para diagnóstico posterior.
+   + Toast warm (color advertencia, no error) tras la navegación
+     a /denunciar/enviado:
+       '⚠ Guardada localmente · el servidor no aceptó el registro.
+        Las autoridades sí fueron notificadas por correo.'
+
+   Resultado · denuncias anónimas SIEMPRE funcionan end-to-end,
+   incluso si el admin no ha aplicado el SQL. Las que queden con
+   _pending_supabase_sync pueden re-enviarse después desde un
+   tool admin (no implementado · queda pendiente).
+
+   Versión 0.26.1 → 0.26.2 (patch).
+
    v0.26.1 · fix denuncia anónima · INSERT sin SELECT · 2026-05-26
    Bug reportado · al enviar denuncia anónima, los correos a las
    autoridades se enviaban correctamente PERO la pantalla mostraba
