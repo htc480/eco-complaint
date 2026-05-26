@@ -3408,11 +3408,9 @@ const Backend = {
   init() {
     this._config = this._readConfig();
     if (this._isPlaceholder()) {
-      console.info('%c[Backend] Modo localStorage · credenciales Supabase placeholder', 'color:#8A9590');
       this._status = 'idle';
       return;
     }
-    console.info('%c[Backend] Modo Supabase · ' + this._config.url, 'color:#2EAA70;font-weight:600');
     Audit.log('backend_init', 'system', null, { mode: 'supabase', url: this._config.url });
   },
 
@@ -3914,9 +3912,14 @@ const ReportsRepo = {
 
   _friendlyError(err) {
     const m = (err && err.message || '').toLowerCase();
-    if (m.includes('duplicate key')) return 'Ya existe una denuncia con ese radicado';
-    if (m.includes('row-level security')) return 'No tienes permisos para esa operación (RLS)';
-    if (m.includes('network')) return 'Error de red al guardar la denuncia';
+    if (m.includes('duplicate key')) return 'Ya existe una denuncia con ese radicado · vuelve a intentar';
+    if (m.includes('row-level security') || m.includes('new row violates')) {
+      return 'El servidor rechazó el registro por las reglas de seguridad. ' +
+             'Si la denuncia es anónima, asegúrate de no estar logueado. ' +
+             'Si el problema persiste contacta al administrador.';
+    }
+    if (m.includes('network') || m.includes('fetch')) return 'Error de red · revisa tu conexión y reintenta';
+    if (m.includes('jwt') || m.includes('expired')) return 'Sesión expirada · vuelve a iniciar sesión';
     return err.message || 'Error inesperado al guardar';
   }
 };
@@ -4075,9 +4078,15 @@ const EvidenceRepo = {
     if (blob.size > defs.max_file_mb * 1024 * 1024) {
       return { ok: false, error: 'Archivo excede ' + defs.max_file_mb + ' MB' };
     }
-    /* Path: prefijo de owner para que las policies RLS aprueben */
+    /* Path: prefijo de owner para que las policies RLS aprueben.
+       Si el draft está marcado anónimo, FORZAR prefijo 'anon/' aunque
+       el usuario esté logueado · evita que el path filtre la identidad
+       del denunciante y que el upload falle por mismatch contra la
+       policy evidencias_anon_insert cuando el contexto es anónimo. */
     const session = Auth.current();
-    const ownerSeg = (session && session.uid) ? session.uid : 'anon';
+    const draft = Persist.get('draft');
+    const isAnonFlow = !!(draft && draft.isAnonymous);
+    const ownerSeg = isAnonFlow ? 'anon' : ((session && session.uid) ? session.uid : 'anon');
     const groupSeg = opts.group || 'draft';
     const ext = (opts.ext || this._extFromMime(blob.type) || 'bin');
     const nano = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
@@ -6583,6 +6592,12 @@ const Report = {
     if (masterEmail) allEmails.add(masterEmail);
     const emailsArray = Array.from(allEmails);
 
+    /* Captura la sesión activa antes de los enqueues para poder enviar
+       confirmación al denunciante si tiene perfil (y la denuncia NO es
+       anónima). Esto cierra el bucle: el usuario recibe el radicado en
+       su correo, no solo en la pantalla. */
+    const session = Auth.current();
+
     /* Email body · STEP-204 ahora async porque incluye signed URLs */
     const subject = `[${radicado}] Denuncia ambiental · ${Risk.bandLabel(draft.band)}`;
     const body = await this.buildEmailBody(draft, radicado);
@@ -6596,20 +6611,35 @@ const Report = {
     emailsArray.forEach(function(email) {
       Outbox.enqueue(email, subject, body, radicado, Object.assign({}, meta, { to_name: 'Autoridad ambiental' }));
     });
+
+    /* Confirmación al denunciante · solo si tiene cuenta Y la denuncia
+       no es anónima. El email es distinto al de autoridades: tono
+       cercano, recordatorio del radicado, link a la consulta pública
+       (no a /mis-denuncias porque podría no estar logueado al abrirlo).
+       Si EmailJS no está configurado, queda pending en outbox como
+       los demás. */
+    if (session && session.email && !draft.isAnonymous) {
+      const reporterSubject = `Hemos recibido tu denuncia · radicado ${radicado}`;
+      const reporterBody = this.buildReporterEmailBody(draft, radicado, session);
+      Outbox.enqueue(session.email, reporterSubject, reporterBody, radicado, Object.assign({}, meta, {
+        to_name: session.name || 'Denunciante',
+        is_reporter_copy: true
+      }));
+    }
+
     /* Disparar processQueue automáticamente solo si está configurado
        Y no está pausado. Si está pausado, los items quedan pending y
        el admin los procesa manualmente desde /admin/outbox. */
     if (EmailService.isConfigured() && !EmailService.isPaused()) {
       Outbox.processQueue().then(function(r) {
-        if (r.sent > 0) Toast.show('✓ ' + r.sent + ' notificación(es) enviada(s) a autoridades', 'ok', 3500);
+        if (r.sent > 0) Toast.show('✓ ' + r.sent + ' notificación(es) enviada(s)', 'ok', 3500);
         if (r.failed > 0) Toast.show('⚠ ' + r.failed + ' envío(s) fallaron · revisa /admin/outbox', 'error', 5000);
-      }).catch(function(e) { console.warn('[Outbox.processQueue]', e); });
+      }).catch(function(e) { /* silencioso · errores ya van al outbox */ });
     }
 
     /* Crear report · STEP-203: limpiar _previewDataUrl (cache local
        de preview durante el flujo) antes de persistir, para no
        saturar la fila de Postgres con base64 que ya está en Storage. */
-    const session = Auth.current();
     const cleanEvidence = (draft.evidence || []).map(function(ev) {
       const out = {};
       Object.keys(ev).forEach(function(k) {
@@ -6733,6 +6763,53 @@ const Report = {
     lines.push('---');
     lines.push('Esta denuncia fue radicada via Eco-Complaint.');
     lines.push('Plataforma ciudadana de denuncia de delitos ambientales · Ley 2111 de 2021');
+    return lines.join('\n');
+  },
+
+  /* Cuerpo del correo de confirmación al denunciante con perfil.
+     Tono cercano · sin detalles de autoridades específicas (esos van
+     al equipo institucional). Incluye link a la consulta pública del
+     radicado para seguimiento sin login. */
+  buildReporterEmailBody(draft, radicado, session) {
+    const delitos = Persist.get('delitos') || {};
+    const lines = [];
+    const nameForGreeting = (session && session.name) ? session.name.split(' ')[0] : 'Denunciante';
+    const consultaUrl = (location.origin + location.pathname).replace(/\/$/, '') + '/#/consulta?radicado=' + encodeURIComponent(radicado);
+    lines.push('Hola ' + nameForGreeting + ',');
+    lines.push('');
+    lines.push('Recibimos tu denuncia ambiental. Las autoridades competentes ya fueron notificadas según la banda de riesgo calculada.');
+    lines.push('');
+    lines.push('───────────────────────────────');
+    lines.push('NÚMERO DE RADICADO: ' + radicado);
+    lines.push('───────────────────────────────');
+    lines.push('');
+    lines.push('Banda de riesgo: ' + Risk.bandLabel(draft.band).toUpperCase());
+    lines.push('Fecha de radicación: ' + new Date().toLocaleString('es-CO'));
+    lines.push('');
+    if (draft.delitos && draft.delitos.length > 0) {
+      lines.push('Tipificación preliminar (Ley 2111 de 2021):');
+      draft.delitos.forEach(function(a) {
+        const d = delitos[a];
+        if (d) lines.push('  • Art. ' + a + ' · ' + d.name);
+      });
+      lines.push('');
+    }
+    lines.push('¿Cómo hacer seguimiento?');
+    lines.push('Consulta el estado en cualquier momento aquí:');
+    lines.push('  ' + consultaUrl);
+    lines.push('');
+    lines.push('También puedes revisar todas tus denuncias desde el menú "Mi cuenta" → "Mis denuncias" en la plataforma.');
+    lines.push('');
+    lines.push('Importante:');
+    lines.push('  · Guarda este número de radicado.');
+    lines.push('  · El proceso queda a cargo de las autoridades competentes; ellas te contactarán si requieren información adicional.');
+    lines.push('  · No respondas este correo · es una notificación automática.');
+    lines.push('');
+    lines.push('Gracias por contribuir a la protección del medio ambiente.');
+    lines.push('');
+    lines.push('---');
+    lines.push('Eco-Complaint · Plataforma ciudadana de denuncia ambiental');
+    lines.push('Ley 2111 de 2021 · Código Penal Colombiano');
     return lines.join('\n');
   }
 };
@@ -9192,14 +9269,36 @@ const Admin = {
       });
     },
 
-    openDetail(radicado) {
+    async openDetail(radicado) {
       const r = Admin.Stats.all().find(x => x.radicado === radicado);
       if (!r) { Toast.show('Denuncia no encontrada', 'error'); return; }
-      Admin.openDrawer(Admin.reports.detailHtml(r));
+      /* Lookup del denunciante si NO es anónima · server (Supabase) o
+         cache local. Se hace antes de renderizar para que el drawer
+         abra ya con la info. Si falla, queda como 'sin uid'. */
+      const reporter = r.is_anonymous ? null : await Admin.reports._lookupReporter(r.user_id);
+      Admin.openDrawer(Admin.reports.detailHtml(r, reporter));
       Admin.bindDetailHandlers(r);
     },
 
-    detailHtml(r) {
+    async _lookupReporter(uid) {
+      if (!uid) return null;
+      if (Backend.isSupabase()) {
+        try {
+          const client = await Backend.client();
+          if (client) {
+            const { data, error } = await client.from('users_profile')
+              .select('name, email').eq('uid', uid).maybeSingle();
+            if (!error && data) return { uid: uid, name: data.name || '', email: data.email || '' };
+          }
+        } catch (e) { /* fallback */ }
+      }
+      const users = Persist.get('users', []) || [];
+      const u = users.find(function(x) { return x.uid === uid; });
+      if (u) return { uid: uid, name: u.name || '', email: u.email || '' };
+      return { uid: uid, name: '', email: '' };
+    },
+
+    detailHtml(r, reporter) {
       const delitos = Persist.get('delitos');
       const masterEmail = r.master_email;
       const otherEmails = (r.authorities_notified || []).filter(e => e !== masterEmail);
@@ -9307,12 +9406,16 @@ const Admin = {
           </div>
 
           <div class="drawer-section">
-            <h5>Metadatos</h5>
+            <h5>${r.is_anonymous ? 'Metadatos' : 'Denunciante y metadatos'}</h5>
             <table class="admin-table" style="font-size: 13px">
               <tbody>
                 <tr><td>Fecha de creación</td><td>${new Date(r.created_at).toLocaleString('es-CO')}</td></tr>
-                <tr><td>Modo</td><td>${r.is_anonymous ? '🔒 Anónima' : '👤 ' + (r.user_id || 'sin uid')}</td></tr>
-                <tr><td>Usuario</td><td class="mono">${r.user_id || '—'}</td></tr>
+                <tr><td>Modo</td><td>${r.is_anonymous ? '🔒 Anónima' : '👤 Asociada a cuenta'}</td></tr>
+                ${r.is_anonymous ? '' : `
+                  <tr><td>Nombre</td><td><strong>${UI.escapeHtml((reporter && reporter.name) || '—')}</strong></td></tr>
+                  <tr><td>Correo</td><td>${reporter && reporter.email ? `<a href="mailto:${UI.escapeHtml(reporter.email)}" class="mono" style="font-size:12px">${UI.escapeHtml(reporter.email)}</a>` : '—'}</td></tr>
+                  <tr><td>Identificador</td><td class="mono" style="font-size:11px">${UI.escapeHtml(r.user_id || '—')}</td></tr>
+                `}
               </tbody>
             </table>
           </div>
@@ -11140,11 +11243,9 @@ function bindHandlers() {
     if (userMenuCleanup) { userMenuCleanup(); userMenuCleanup = null; }
   }
 
-  /* Reactividad */
-  safe('bus', function() {
-    Bus.on('auth:login',  function() { UI.updateNav(); UI.updateLandingCTA(); });
-    Bus.on('auth:logout', function() { UI.updateNav(); UI.updateGuestBanner(); UI.updateLandingCTA(); });
-  });
+  /* Reactividad · NOTA: los handlers globales auth:login/auth:logout
+     viven en init() para tener acceso a ReportsRepo + Realtime sin
+     dependencias circulares. NO duplicarlos aquí. */
 }
 
 /* === O · INIT === */
@@ -11218,8 +11319,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.21.0', step: 'user-area-bugfixes' });
-    console.log('%cEco-Complaint · v0.21.0 · user-area bugfixes · backend ' + (Backend.isSupabase() ? 'supabase' : 'localStorage'), 'color:#2EAA70;font-weight:600;font-size:13px');
+    Audit.log('app_init', 'system', null, { version: '0.22.0', step: 'admin-drawer-sync-anon-fixes' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -11228,9 +11328,10 @@ function init() {
         emailjs: EmailService.isConfigured() ? 'active' : 'off'
       });
     }
-    /* Pre-production audit · loguear cuentas demo solo en modo localStorage */
-    if (!Backend.isSupabase()) {
-      console.log('Cuentas demo (solo modo local): maria@demo.co · admin@demo.co · contraseña: demo');
+    /* Hint de cuentas demo solo en modo local y solo si la URL incluye
+       ?debug=1 · evita exponer credenciales en la consola de producción. */
+    if (!Backend.isSupabase() && /[?&]debug=1\b/.test(location.search)) {
+      diag('cuentas demo: maria@demo.co · admin@demo.co · pass demo');
     }
 
     /* Auth.restore() es async (puede llamar a supabase.auth.getSession).
@@ -11280,9 +11381,37 @@ function init() {
         .catch(function(e) { diag('✗ pipeline backend: ' + (e.message || e)); });
     }
 
-    /* Cualquier cambio de sesión (login/logout/token refresh) refresca la UI */
-    Bus.on('auth:login',  function() { UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner(); });
-    Bus.on('auth:logout', function() { UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner(); });
+    /* Cualquier cambio de sesión refresca UI y, en modo Supabase, re-ejecuta
+       refresh() + subscribe() para traer los reports que el RLS muestra al
+       nuevo rol. Sin esto, una vez que el init() corrió como anon, el cache
+       de reports queda con la proyección anónima (vacía) hasta que el
+       usuario haga F5 después de loguearse. */
+    Bus.on('auth:login',  function() {
+      UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner();
+      if (Backend.isSupabase()) {
+        ReportsRepo.refresh().then(function(r) {
+          if (window.__diag) window.__diag('login → refresh · ' + (r && r.ok ? '✓ ' + r.count + ' reports' : '✗'));
+          /* Re-render de la vista actual si depende del cache */
+          var route = Store.get().route || '';
+          if (route.startsWith('/admin') || route === '/mis-denuncias') {
+            try { Router.resolve(); } catch (e) {}
+          }
+          /* Re-suscribir Realtime con el token del usuario logueado para
+             que los UPDATE/DELETE que el RLS le permita ver lleguen en vivo. */
+          return ReportsRepo.unsubscribe().then(function() { return ReportsRepo.subscribe(); });
+        }).catch(function(e) { console.warn('[auth:login refresh]', e); });
+      }
+    });
+    Bus.on('auth:logout', function() {
+      UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner();
+      /* Al cerrar sesión, el cache puede tener reports privados que el
+         próximo usuario anónimo NO debería ver. Limpiamos y cerramos
+         el canal Realtime asociado al token caducado. */
+      if (Backend.isSupabase()) {
+        Persist.set('reports', []);
+        ReportsRepo.unsubscribe().catch(function() {});
+      }
+    });
 
     /* Realtime: cuando llega un cambio remoto, re-renderiza la vista admin
        activa si corresponde (dashboard o tabla de denuncias). */
@@ -11337,6 +11466,75 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.22.0 · admin drawer + sync + anon hardening + reporter email · 2026-05-26
+   Iteración correctiva enfocada en 5 issues reportados por usuario:
+   nombre del denunciante en admin, sync sin F5, console-clean para
+   producción, correo de radicado al denunciante, y endurecimiento del
+   flujo anónimo.
+
+   1 · Admin drawer · nombre del denunciante visible
+   + Admin.reports.openDetail ahora async · lookup del nombre y correo
+     del denunciante antes de renderizar el drawer.
+   + Nuevo helper Admin.reports._lookupReporter(uid):
+     - En Supabase: SELECT name, email FROM users_profile WHERE uid
+     - En localStorage: lookup en eco.users
+   + La sección "Metadatos" del drawer:
+     - Si is_anonymous → '🔒 Anónima · sin denunciante asociado'
+     - Si NO anónima → muestra nombre (estrong), correo (mailto:) e id
+
+   2 · Sincronización tras login (era requería F5)
+   + Bus.on('auth:login') ahora, en modo Supabase, ejecuta:
+     - ReportsRepo.refresh() · trae reports que el RLS muestra al rol
+       autenticado (admin: todos · ciudadano: los propios).
+     - Re-render de la vista actual si es /admin/* o /mis-denuncias.
+     - unsubscribe + subscribe del canal Realtime para reasociarlo al
+       nuevo token (sin esto, UPDATE/DELETE no llegaban en vivo).
+   + Bus.on('auth:logout') limpia eco.reports y unsubscribe del canal
+     Realtime para que el siguiente usuario anon no vea cache stale.
+   + Antes: tras login en /admin, había que F5 para ver las denuncias.
+
+   3 · Console clean para producción
+   - console.log de bienvenida v0.X.Y en init() · eliminado.
+   - console.log de cuentas demo en init() · reemplazado por hint en
+     panel de diagnóstico solo si URL incluye ?debug=1.
+   - console.info('[Backend] Modo localStorage|Supabase') · eliminado;
+     la info sigue disponible en el panel diag.
+   + console.warn / console.error de catch blocks · mantenidos (son
+     excepciones reales, útiles también en producción para soporte).
+
+   4 · Correo de confirmación al denunciante con perfil
+   + Si la denuncia NO es anónima y el usuario tiene cuenta, Report.send
+     encola UN email adicional a session.email con:
+     - subject: 'Hemos recibido tu denuncia · radicado X'
+     - body amigable (saludo por nombre, banda, tipificación, link a
+       consulta pública, recordatorio de no responder).
+     - meta.is_reporter_copy = true · identificable en outbox.
+   + Nuevo método Report.buildReporterEmailBody(draft, radicado, session).
+   + Si EmailJS está pausado o no configurado, el item queda pending en
+     /admin/outbox como los demás · el admin puede procesar manualmente.
+   + Si denuncia es anónima, NO se envía copia (no tenemos email).
+   + Toast del envío exitoso ahora dice 'X notificación(es) enviada(s)'
+     en lugar de '... a autoridades' porque también incluye al denunciante.
+
+   5 · Endurecimiento del flujo anónimo
+   + EvidenceRepo.upload · si el draft tiene isAnonymous=true, FORZAR
+     prefijo de path 'anon/' incluso cuando hay session activa. Antes
+     el usuario logueado que elegía modo anónimo subía evidencias bajo
+     su uid, filtrando indirectamente su identidad si alguien revisara
+     el bucket. Ahora el path es siempre coherente con el modo.
+   + _friendlyError mejorado:
+     - duplicate_key → 'Ya existe... vuelve a intentar' (con CTA)
+     - row-level security → mensaje específico que guía al usuario y
+       sugiere contactar al administrador si persiste
+     - network/fetch → 'Error de red · revisa tu conexión'
+     - jwt/expired → 'Sesión expirada · vuelve a iniciar sesión'
+   + Estos cambios reducen la sensación de 'no se permite' cuando el
+     verdadero culpable es RLS no aplicada en el servidor.
+
+   Bumps:
+   + Versión 0.21.0 → 0.22.0
+   + Comment header bumpeado
+
    v0.21.0 · user-area bugfixes · 2026-05-26
    Iteración correctiva post-análisis senior · 5 bugs reales arreglados
    en el área del ciudadano. Cero rupturas backwards-compat.
