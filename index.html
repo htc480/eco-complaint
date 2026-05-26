@@ -6740,9 +6740,18 @@ const EmailService = {
      campos faltantes a tu template en el dashboard de EmailJS. */
   _params(item) {
     const meta = item.meta || {};
-    const consulta_url = (location.protocol === 'http:' || location.protocol === 'https:')
-      ? location.origin + location.pathname + '#/consulta?radicado=' + encodeURIComponent(item.report_radicado || '')
-      : '';
+    /* URL canónica de consulta · misma normalización que en
+       Report.buildReporterEmailBody. Sin esto, si el HTML se carga
+       desde /index.html, el link queda como /index.html#/consulta
+       (que funciona pero se ve sucio) o peor /index.html/#/consulta
+       que GitHub Pages puede 404ear. */
+    let consulta_url = '';
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      let basePath = location.pathname;
+      if (/\.[a-z0-9]+$/i.test(basePath)) basePath = basePath.replace(/\/[^/]*$/, '/');
+      if (basePath.charAt(basePath.length - 1) !== '/') basePath += '/';
+      consulta_url = location.origin + basePath + '#/consulta?radicado=' + encodeURIComponent(item.report_radicado || '');
+    }
     return {
       to_email:     item.to,
       to_name:      meta.to_name || 'Autoridad ambiental',
@@ -7094,7 +7103,15 @@ const Report = {
     const delitos = Persist.get('delitos') || {};
     const lines = [];
     const nameForGreeting = (session && session.name) ? session.name.split(' ')[0] : 'Denunciante';
-    const consultaUrl = (location.origin + location.pathname).replace(/\/$/, '') + '/#/consulta?radicado=' + encodeURIComponent(radicado);
+    /* URL canónica de consulta · garantiza que el link en el correo
+       lleve siempre al hash routing del SPA, sin importar si el HTML
+       fue accedido desde / o desde /index.html. Patrón:
+         https://host/<base>/#/consulta?radicado=X
+       Sin /index.html residual y sin doble slash. */
+    let basePath = location.pathname;
+    if (/\.[a-z0-9]+$/i.test(basePath)) basePath = basePath.replace(/\/[^/]*$/, '/');
+    if (basePath.charAt(basePath.length - 1) !== '/') basePath += '/';
+    const consultaUrl = location.origin + basePath + '#/consulta?radicado=' + encodeURIComponent(radicado);
     lines.push('Hola ' + nameForGreeting + ',');
     lines.push('');
     lines.push('Recibimos tu denuncia ambiental. Las autoridades competentes ya fueron notificadas según la banda de riesgo calculada.');
@@ -11859,7 +11876,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.25.0', step: 'dane-mgn-geojson' });
+    Audit.log('app_init', 'system', null, { version: '0.25.1', step: 'spa-404-redirect' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12046,6 +12063,39 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.25.1 · SPA fallback en GitHub Pages · 2026-05-26
+   Fix de un bug que daba 404 cuando alguien accedía a un radicado
+   por URL sin el '#' del hash routing (típicamente: tipear el URL
+   manualmente, copiar/pegar desde apps que strippan el fragment,
+   o un client de correo que reformatea links).
+
+   1 · Nuevo archivo /404.html con SPA redirect estándar
+   + GitHub Pages sirve 404.html para cualquier path inexistente.
+     Nuestro 404.html ejecuta JS que reconstruye la URL canónica
+     con hash routing y hace location.replace() (sin entrada al
+     historial).
+   + Maneja correctamente:
+       /consulta?radicado=X            → /#/consulta?radicado=X
+       /mi-perfil                      → /#/mi-perfil
+       /admin/denuncias                → /#/admin/denuncias
+       (con subpath GitHub Pages también: /eco-complaint/ se
+       preserva como base)
+   + Detecta dominio personalizado vs *.github.io para construir
+     bien el basePath.
+   + Skip de redirect si el path termina en extensión de asset
+     (.json, .png, .css, etc) · estos siguen siendo 404 real.
+   + Mensaje visible "Redirigiendo…" mientras JS ejecuta · plus
+     <noscript> con instrucción manual si JS está desactivado.
+
+   2 · URLs canónicas en correos y QR
+   + EmailService._params y Report.buildReporterEmailBody ahora
+     normalizan location.pathname removiendo /index.html residual.
+     Antes: 'host/index.html#/consulta?...' (funciona pero feo) o
+     'host/index.html/#/...' (ese sí daba 404 en algunos hosts).
+     Ahora: 'host/#/consulta?...' siempre · canónica y robusta.
+
+   Versión 0.25.0 → 0.25.1 (patch).
+
    v0.25.0 · GeoJSON oficial DANE-MGN 2025 · 2026-05-26
    Sustitución del GeoJSON de departamentos (Natural Earth) por la
    fuente oficial del DANE · Marco Geoestadístico Nacional 2025, y
