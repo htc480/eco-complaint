@@ -9611,6 +9611,43 @@ const Admin = {
       });
       return Object.entries(counts).sort(function(a, b) { return b[1] - a[1]; });
     },
+
+    /* Helpers de severidad agregada · por departamento o municipio.
+       Distintos a byDepartment/byMunicipio porque ordenan por GRAVEDAD
+       acumulada (suma de scores), no por conteo. Útil para identificar
+       lugares de máxima urgencia incluso con pocas denuncias.
+       Retornan [{ name, count, totalScore, avgScore, maxScore, topBand
+       }, ...] ordenados por totalScore desc. topBand viene del avgScore
+       redondeado · sirve para colorear la barra por gravedad. */
+    _aggregateByLocation(getKey) {
+      const acc = {};
+      this.all().forEach(function(r) {
+        const key = getKey(r);
+        if (!key) return;
+        if (!acc[key]) acc[key] = { name: key, count: 0, totalScore: 0, maxScore: 0 };
+        const score = r.score || (r.severity * r.probability) || 0;
+        acc[key].count += 1;
+        acc[key].totalScore += score;
+        if (score > acc[key].maxScore) acc[key].maxScore = score;
+      });
+      const list = Object.values(acc);
+      list.forEach(function(item) {
+        item.avgScore = item.count > 0 ? item.totalScore / item.count : 0;
+        item.topBand = Risk.band(Math.round(item.avgScore));
+      });
+      list.sort(function(a, b) { return b.totalScore - a.totalScore; });
+      return list;
+    },
+    byDepartmentSeverity() {
+      return this._aggregateByLocation(function(r) {
+        return r.location && r.location.department;
+      });
+    },
+    byMunicipioSeverity() {
+      return this._aggregateByLocation(function(r) {
+        return r.location && r.location.municipio;
+      });
+    },
     byDay(n = 30) {
       const days = [];
       for (let i = n - 1; i >= 0; i--) {
@@ -9696,10 +9733,14 @@ const Admin = {
       const max = Math.max(...data.map(d => d.value), 1);
       return `<div class="hbars">${data.map(d => {
         const w = (d.value / max) * 100;
+        /* valueDisplay opcional permite mostrar texto compuesto
+           (ej. '47 (12)' para 'totalScore (count)') sin perder el
+           valor numérico que usamos para escalar la barra. */
+        const display = d.valueDisplay != null ? d.valueDisplay : d.value;
         return `<div class="hbar-row">
           <div class="hbar-label" title="${d.label}">${d.label}</div>
           <div class="hbar-track"><div class="hbar-fill" style="width:${w.toFixed(1)}%;background:${d.color || 'var(--brand)'}"></div></div>
-          <div class="hbar-value">${d.value}</div>
+          <div class="hbar-value">${display}</div>
         </div>`;
       }).join('')}</div>`;
     }
@@ -9733,13 +9774,23 @@ const Admin = {
       const byBand = stats.byBand();
       const byDay = stats.byDay(30);
       const byDelito = stats.byDelito().slice(0, 5);
-      const byDept = stats.byDepartment().slice(0, 8);
-      const byMuni = stats.byMunicipio().slice(0, 8);
+      const byDeptSev = stats.byDepartmentSeverity();   /* lista con totalScore/avgScore/topBand */
+      const byMuniSev = stats.byMunicipioSeverity();
+      const byDept = byDeptSev.slice(0, 8);              /* mismo dataset, reordenamos abajo */
+      const byMuni = byMuniSev.slice(0, 8);
       const reportsWithCoords = stats.all().filter(function(r) { return r.location && typeof r.location.lat === 'number'; }).length;
       const reportsWithDept = stats.all().filter(function(r) { return r.location && r.location.department; }).length;
       const reportsWithMuni = stats.all().filter(function(r) { return r.location && r.location.municipio; }).length;
 
       const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
+      /* Top-N por CANTIDAD · ordenamos por count desc reutilizando los
+         items que ya tienen topBand para colorear cada barra según la
+         banda promedio de las denuncias de ese lugar. */
+      const byDeptByCount = byDeptSev.slice().sort(function(a, b) { return b.count - a.count; }).slice(0, 8);
+      const byMuniByCount = byMuniSev.slice().sort(function(a, b) { return b.count - a.count; }).slice(0, 8);
+      /* Top-N por GRAVEDAD (suma de scores) · ranking de urgencia. */
+      const byDeptByGravity = byDeptSev.slice(0, 8);
+      const byMuniByGravity = byMuniSev.slice(0, 8);
       const donutData = ['bajo', 'medio', 'alto', 'critico', 'extremo'].map(b => ({
         label: Risk.bandLabel(b), value: byBand[b], color: bandColors[b]
       }));
@@ -9811,27 +9862,58 @@ const Admin = {
         ${reportsWithCoords > 0 ? `
         <div class="dash-grid" style="margin-top: var(--s-6)">
           <div class="dash-card">
-            <h4>Top departamentos</h4>
-            ${byDept.length > 0 ? `
-              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithDept} de ${reportsWithCoords} denuncias con departamento asignado</p>
-              ${Admin.Charts.hbars(byDept.map(function(e) {
-                return { label: e[0], value: e[1], color: 'var(--brand)' };
+            <h4>Top departamentos · por cantidad</h4>
+            ${byDeptByCount.length > 0 ? `
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithDept} de ${reportsWithCoords} denuncias con departamento asignado · barras coloreadas por banda promedio</p>
+              ${Admin.Charts.hbars(byDeptByCount.map(function(e) {
+                return { label: e.name, value: e.count, color: bandColors[e.topBand] || 'var(--brand)' };
               }))}
             ` : `
               <p class="soft" style="font-size: 13px">El departamento se asigna por geometría (GeoJSON local). Si aún no aparecen, revisa que <code>assets/co-departamentos.geojson</code> esté accesible.</p>
             `}
           </div>
           <div class="dash-card">
-            <h4>Top municipios</h4>
-            ${byMuni.length > 0 ? `
-              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithMuni} de ${reportsWithCoords} denuncias con municipio asignado</p>
-              ${Admin.Charts.hbars(byMuni.map(function(e) {
-                return { label: e[0], value: e[1], color: 'var(--brand-deep)' };
+            <h4>Top municipios · por cantidad</h4>
+            ${byMuniByCount.length > 0 ? `
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithMuni} de ${reportsWithCoords} denuncias con municipio asignado · barras coloreadas por banda promedio</p>
+              ${Admin.Charts.hbars(byMuniByCount.map(function(e) {
+                return { label: e.name, value: e.count, color: bandColors[e.topBand] || 'var(--brand-deep)' };
               }))}
             ` : `
               <p class="soft" style="font-size: 13px">El municipio se resuelve vía Nominatim (OpenStreetMap) con cache. Tras unos segundos aparecerán aquí, máximo 50 por sesión por rate-limit.</p>
               <p class="soft" style="font-size: 12px; margin-top: 8px">Para resolución offline e inmediata, agrega <code>assets/co-municipios.geojson</code>.</p>
             `}
+          </div>
+        </div>
+
+        <div class="dash-grid" style="margin-top: var(--s-6)">
+          <div class="dash-card">
+            <h4>🚨 Ranking de departamentos · por urgencia</h4>
+            ${byDeptByGravity.length > 0 ? `
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">Ordenados por suma de score (severidad × probabilidad). El número grande es el score acumulado · entre paréntesis cuántas denuncias lo aportan · color = banda promedio.</p>
+              ${Admin.Charts.hbars(byDeptByGravity.map(function(e) {
+                return {
+                  label: e.name + ' · max ' + e.maxScore + '/25',
+                  value: e.totalScore,
+                  valueDisplay: e.totalScore + ' (' + e.count + ')',
+                  color: bandColors[e.topBand] || 'var(--alarm)'
+                };
+              }))}
+            ` : `<p class="soft" style="font-size: 13px">Sin datos suficientes para el ranking.</p>`}
+          </div>
+          <div class="dash-card">
+            <h4>🚨 Ranking de municipios · por urgencia</h4>
+            ${byMuniByGravity.length > 0 ? `
+              <p class="soft" style="font-size: 13px; margin-bottom: 8px">Ordenados por suma de score · permite ver dónde concentrar la respuesta institucional aunque haya pocas denuncias graves.</p>
+              ${Admin.Charts.hbars(byMuniByGravity.map(function(e) {
+                return {
+                  label: e.name + ' · max ' + e.maxScore + '/25',
+                  value: e.totalScore,
+                  valueDisplay: e.totalScore + ' (' + e.count + ')',
+                  color: bandColors[e.topBand] || 'var(--alarm)'
+                };
+              }))}
+            ` : `<p class="soft" style="font-size: 13px">Sin datos suficientes para el ranking.</p>`}
           </div>
         </div>
         ` : ''}
@@ -12300,7 +12382,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.6', step: 'auth-callback-mobile-menu' });
+    Audit.log('app_init', 'system', null, { version: '0.27.0', step: 'severity-rankings' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12509,6 +12591,52 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.27.0 · rankings por gravedad + coloreado por banda · 2026-05-26
+   Dos vistas analíticas nuevas en el dashboard admin más coloreado
+   semántico de las hbars existentes.
+
+   1 · Nuevos helpers en Admin.Stats
+   + Admin.Stats._aggregateByLocation(getKey) · función interna que
+     agrega reports por departamento o municipio. Retorna items con
+     name, count, totalScore (suma de score), avgScore (promedio),
+     maxScore (peor caso), topBand (Risk.band del avgScore).
+   + byDepartmentSeverity() / byMunicipioSeverity() · ordenados por
+     totalScore desc.
+
+   2 · Dos cards nuevos en el dashboard:
+   + '🚨 Ranking de departamentos · por urgencia'
+   + '🚨 Ranking de municipios · por urgencia'
+   Hbars cuyo valor es la SUMA de scores (no el count). La etiqueta
+   incluye 'max X/25' para resaltar el peor caso individual. El
+   número de la derecha muestra 'totalScore (count)' para que se
+   note cuántas denuncias aportan al total. Color de la barra =
+   banda promedio (extremo→rojo oscuro, crítico→rojo, alto→coral,
+   medio→ámbar, bajo→verde).
+
+   3 · Coloreado por banda en los Top existentes
+   + 'Top departamentos · por cantidad' y 'Top municipios · por
+     cantidad' ya no usan un color uniforme (var(--brand) o
+     var(--brand-deep)). Cada barra se colorea con la banda
+     promedio del lugar · permite distinguir, p.ej., Antioquia
+     con 50 denuncias 'bajo' (verde) de Chocó con 5 denuncias
+     'extremo' (rojo oscuro).
+
+   4 · Admin.Charts.hbars soporta valueDisplay opcional
+   + Sin tocar comportamiento existente, ahora una serie puede
+     incluir { value, valueDisplay } · el value escala la barra,
+     el display se imprime tal cual. Útil para mostrar 'totalScore
+     (count)' en los rankings nuevos.
+
+   Análisis para defensa de tesis:
+   El ranking por urgencia es la métrica correcta para asignación
+   de recursos institucionales. Un departamento con 30 denuncias
+   'bajo' (score 4 cada una = 120 total) NO es prioritario sobre
+   uno con 6 denuncias 'crítico' (score 18 cada una = 108) si
+   ambos requieren atención inmediata. La suma de scores captura
+   eso sin perder el contexto (count entre paréntesis).
+
+   Versión 0.26.6 → 0.27.0 (minor · feature visible nueva).
+
    v0.26.6 · auth callback + menú móvil · 2026-05-26
    Tres bugs reportados, dos arreglados directamente y el tercero
    diagnosticado:
