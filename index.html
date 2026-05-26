@@ -4981,7 +4981,15 @@ const Router = {
 
   navigate(path) { window.location.hash = '#' + path; },
   resolve() {
-    const hash = (window.location.hash || '#/').slice(1);
+    const rawHash = (window.location.hash || '#/').slice(1);
+    /* Separar path del query string · si el hash es '/consulta?radicado=X',
+       el path para el lookup de rutas es '/consulta' y la query queda
+       disponible para que la vista la consuma (PublicLookup.render lee
+       window.location.hash.split('?')[1]). Sin esta separación, el
+       comparador r.path === hash fallaba para cualquier ruta con query
+       y caía en view-404. */
+    const queryIdx = rawHash.indexOf('?');
+    const hash = queryIdx === -1 ? rawHash : rawHash.slice(0, queryIdx);
     /* Métricas · arrancar timing de page-render antes de resolver vista */
     Metrics.recordPageStart(hash);
     /* STEP-FLOW-REDESIGN · Redirect de rutas obsoletas.
@@ -11896,7 +11904,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.25.2', step: 'backfill-race-publiclookup-retro' });
+    Audit.log('app_init', 'system', null, { version: '0.25.3', step: 'router-strip-query' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12105,6 +12113,33 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.25.3 · router despacha rutas con query string · 2026-05-26
+   Bug crítico encontrado y reportado por el usuario después de la
+   auditoría: cualquier ruta con query string (típicamente
+   /consulta?radicado=X que llega del correo o del SentView)
+   cargaba la vista 404 "Ruta no encontrada".
+
+   Causa raíz · Router.resolve() comparaba el hash COMPLETO
+   (incluido el query string) contra los paths registrados:
+     this.routes.find(r => r.path === hash)
+   Para hash = '/consulta?radicado=ECO-X' la comparación
+   r.path === '/consulta' falla, y caía al fallback view-404.
+
+   Fix · separar path del query antes del lookup. El query queda
+   disponible vía window.location.hash.split('?')[1] que ya es lo
+   que usan PublicLookup.search y Admin.reports.render para leer
+   ?radicado=X. Solo cambia la variable local 'hash' usada por
+   routes.find().
+
+   Beneficio adicional · Store.set({ route: hash }) ahora guarda
+   '/consulta' en vez de '/consulta?radicado=X'. Esto arregla
+   comparaciones del tipo route === '/consulta' que antes fallaban
+   con query (UI.updateNav, UI.updateGuestBanner, FlowStepper).
+   Y Metrics.recordPageStart deja de fragmentar métricas por
+   cada radicado distinto.
+
+   Versión 0.25.2 → 0.25.3 (patch).
+
    v0.25.2 · backfill race + consulta retro-compat · 2026-05-26
    Auditoría funcional reveló dos bugs reales (de 16 hallazgos, 4 eran
    falsos positivos verificados leyendo el código original):
