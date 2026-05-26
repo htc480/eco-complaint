@@ -106,6 +106,12 @@
 <script>
   window.__SUPABASE_URL      = 'https://dkihyoxjicqbwdswfily.supabase.co';      /* ej: https://abcdwxyz.supabase.co */
   window.__SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRraWh5b3hqaWNxYndkc3dmaWx5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg2MzM2ODMsImV4cCI6MjA5NDIwOTY4M30.GVCCG1jn6eUqo4PAD9eb2NLb1YKLUzAHT2-UKocICuc'; /* eyJhbGciOi... (larga, empieza con eyJ) */
+  /* Activa la carga del GeoJSON oficial DANE de municipios
+     (assets/co-municipios.geojson). Sin esta flag, los municipios se
+     resuelven vía Nominatim incremental (más lento, rate-limited).
+     Con la flag, point-in-polygon offline contra los 1.122 municipios
+     del Marco Geoestadístico Nacional (DANE 2025). */
+  window.__ECO_HAS_MUNICIPIOS = true;
 </script>
 
 <!-- Carga diferida del SDK Supabase v2 como módulo ESM.
@@ -6081,7 +6087,9 @@ const GeoLookup = {
      'reports:enriched' cuando termina para que el dashboard se redibuje.
      Procesa departamentos sincrónicamente (rápido) y municipios en
      background (Nominatim rate-limited). */
-  async backfill() {
+  async backfill(opts) {
+    opts = opts || {};
+    const force = !!opts.force;
     if (!this._loaded) await this.load();
     if (!this._loaded) return { ok: false, reason: 'geojson_not_loaded' };
     const reports = Persist.get('reports', []) || [];
@@ -6090,16 +6098,18 @@ const GeoLookup = {
     var pendingMuni = [];
     reports.forEach(function(r) {
       if (!r.location || typeof r.location.lat !== 'number') return;
-      if (!r.location.department) {
+      if (!r.location.department || force) {
         var dep = GeoLookup.lookupDepartment(r.location.lat, r.location.lng);
-        if (dep) { r.location.department = dep; deptChanged++; }
+        if (dep && dep !== r.location.department) { r.location.department = dep; deptChanged++; }
       }
-      if (!r.location.municipio) {
+      if (!r.location.municipio || force) {
         var mu = GeoLookup.lookupMunicipioSync(r.location.lat, r.location.lng);
         if (mu !== undefined && mu !== null) {
-          r.location.municipio = mu;
-          muniSyncChanged++;
-        } else if (mu === undefined) {
+          if (mu !== r.location.municipio) {
+            r.location.municipio = mu;
+            muniSyncChanged++;
+          }
+        } else if (mu === undefined && !r.location.municipio) {
           /* No hay GeoJSON de municipios · pendiente Nominatim */
           pendingMuni.push(r);
         }
@@ -11849,7 +11859,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.24.0', step: 'console-clean-debounce-dashboard' });
+    Audit.log('app_init', 'system', null, { version: '0.25.0', step: 'dane-mgn-geojson' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -11957,12 +11967,20 @@ function init() {
        backfill retroactivo de denuncias existentes sin location.department.
        Async · no bloquea el init. Al terminar, re-renderiza la vista admin
        si está activa para que las analíticas geográficas aparezcan. */
+    /* Version stamp del dataset geográfico activo · si cambia (nuevo
+       upload, sustitución de archivo), force re-backfill para que los
+       reports antiguos se reconcilien con la nueva nomenclatura. La
+       semántica oficial DANE difiere de Natural Earth en algunos
+       nombres (ej. "Bogota" → "Bogotá D.C."). */
+    var GEO_DATASET_VERSION = 'DANE-MGN-2025-v1';
     GeoLookup.load().then(function(ok) {
       if (!ok) return;
-      GeoLookup.backfill().then(function(r) {
+      var lastVer = Persist.get('geo_dataset_version', null);
+      var force = (lastVer !== GEO_DATASET_VERSION);
+      GeoLookup.backfill({ force: force }).then(function(r) {
+        if (r && r.ok) Persist.set('geo_dataset_version', GEO_DATASET_VERSION);
         if (r && (r.dept > 0 || r.muni > 0)) {
-          if (window.__diag) window.__diag('✓ geo backfill · ' + r.dept + ' dept · ' + r.muni + ' muni');
-          /* Refrescar la vista admin para mostrar nuevas analíticas */
+          if (window.__diag) window.__diag('✓ geo backfill' + (force ? ' (forced)' : '') + ' · ' + r.dept + ' dept · ' + r.muni + ' muni');
           var route = Store.get().route || '';
           if (route === '/admin' || route === '/admin/denuncias') {
             try { AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
@@ -12028,6 +12046,60 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.25.0 · GeoJSON oficial DANE-MGN 2025 · 2026-05-26
+   Sustitución del GeoJSON de departamentos (Natural Earth) por la
+   fuente oficial del DANE · Marco Geoestadístico Nacional 2025, y
+   adición del GeoJSON de los 1.122 municipios. Esto da:
+   · Precisión cartográfica oficial (defendible en tesis)
+   · Resolución 100% offline de departamento Y municipio
+   · Atribución correcta: Departamento Administrativo Nacional de
+     Estadística (DANE) · MGN 2025
+
+   1 · assets/co-departamentos.geojson sustituido
+   + 33 features oficiales (32 + Bogotá D.C.) del DPTO_POLITICO 2025.
+   + Tamaño: 962 KB (precisión 3 decimales, ~110 m) vs 230 KB del
+     Natural Earth previo. Vale el extra por ser fuente oficial.
+   + Properties: name (Title Case ES), code (código DPTO_CCDGO).
+   + Edge cases ahora correctos: Leticia dentro de Amazonas y
+     San Andrés y Providencia dentro de su departamento sin
+     necesidad del fallback bbox-único de v0.23.0.
+
+   2 · assets/co-municipios.geojson nuevo (4.1 MB)
+   + 1.122 features del MGN MPIO_GRAFICO 2025.
+   + Properties: name (municipio), dept (departamento padre · útil
+     para joins futuros), code (MPIO_CDPMP de 5 dígitos).
+   + Cargado vía la flag global window.__ECO_HAS_MUNICIPIOS = true
+     que ahora está habilitada por defecto en el head del HTML.
+   + Lookup de municipio es ahora POINT-IN-POLYGON OFFLINE: cero
+     llamadas a Nominatim, sin rate-limit, instantáneo, citable.
+
+   3 · Re-backfill automático al detectar cambio de dataset
+   + Persist.get('geo_dataset_version') guarda el stamp del último
+     dataset usado. Si cambia (nuevo upload, sustitución del archivo),
+     backfill({ force: true }) recalcula department/municipio para
+     TODOS los reports existentes en cache local. Esto reconcilia
+     nombres entre Natural Earth ("Bogota") y DANE ("Bogotá D.C.").
+   + Sin esto, los reports de v0.23.0-v0.24.0 hubieran quedado con
+     nomenclatura antigua mientras los nuevos usan DANE.
+
+   4 · Normalización Title Case con manejo de español
+   + Helper title_es() respeta artículos en minúscula ('de', 'del',
+     'la', 'y') excepto al inicio. Preserva abreviaturas (D.C.).
+   + Casos especiales mapeados explícitamente: ARCHIPIÉLAGO… →
+     "San Andrés y Providencia", BOGOTÁ, D.C. → "Bogotá D.C.",
+     coherente con vistas y filtros previos.
+
+   Nota cartográfica para la tesis:
+   El archivo oficial DANE tiene nomenclatura administrativa formal.
+   "Santiago de Cali" (no "Cali"), "Cartagena de Indias" (no
+   "Cartagena"). Para la búsqueda en /admin/denuncias funciona
+   porque el filtro hace .includes(q.toLowerCase()) y matchea ambos.
+   La columna 'departamento' del CSV export usa los nombres oficiales.
+
+   Bumps:
+   + Versión 0.24.0 → 0.25.0
+   + RSK-77 (Natural Earth precisión subóptima) · CERRADO
+
    v0.24.0 · console-clean + dashboard depts + debounce · 2026-05-26
    Cuatro fixes operacionales reportados por usuario tras v0.23.0.
 
