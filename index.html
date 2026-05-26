@@ -9929,43 +9929,121 @@ const Admin = {
 
   /* ------ USUARIOS ------ */
   users: {
-    render(root) {
-      const users = Persist.get('users', []);
+    /* Render async · lee users_profile del server (Supabase) o cache local.
+       Render inicial con skeleton para no bloquear la UI mientras llega la
+       respuesta del server. Errores comunes:
+       - RLS rechaza (usuario no es admin en users_profile) · mensaje claro
+       - Network falla · fallback a cache local con disclaimer
+       Normaliza created_at/createdAt en un solo campo para que la tabla
+       funcione contra ambos backends. */
+    async render(root) {
+      const isSupa = Backend.isSupabase();
+      const source = isSupa ? 'Supabase · users_profile' : 'localStorage';
+
+      /* Skeleton inicial */
+      root.innerHTML = `
+        <div class="admin-content-head">
+          <div><h2>Usuarios</h2><p>Cargando lista desde ${source}…</p></div>
+        </div>
+        <div class="dash-card">
+          <p class="muted center" style="padding: var(--s-8)">⏳ Cargando usuarios…</p>
+        </div>
+      `;
+
+      /* Fetch · UsersRepo.serverList decide internamente local vs supabase.
+         Pedimos hasta 500 · más que eso no se renderiza usable en una sola
+         tabla; si superas ese volumen es momento de paginar (Fase 4). */
+      const result = await UsersRepo.serverList(500);
       const reports = Admin.Stats.all();
-      const userStats = users.map(u => ({ ...u, reportsCount: reports.filter(r => r.user_id === u.uid).length }));
-      const anonReports = reports.filter(r => r.is_anonymous).length;
+      const anonReports = reports.filter(function(r) { return r.is_anonymous; }).length;
+
+      if (!result.ok) {
+        /* Error en server · mostrar diagnóstico + fallback a cache local */
+        const localUsers = Persist.get('users', []) || [];
+        const hint = (result.error || '').toLowerCase().includes('row-level')
+          ? 'Tu cuenta debe tener role=admin en users_profile para listar todos los usuarios. Asígnalo desde Supabase Dashboard → Table Editor → users_profile.'
+          : 'Revisa la conexión con Supabase o consulta el panel de diagnóstico.';
+        root.innerHTML = `
+          <div class="admin-content-head">
+            <div><h2>Usuarios</h2><p>No se pudo leer del servidor</p></div>
+          </div>
+          <div class="dash-card" style="border-color: var(--alarm); background: var(--alarm-soft)">
+            <h4 style="color: var(--alarm)">✗ Error al consultar users_profile</h4>
+            <p class="mono" style="font-size: 12px; margin: 8px 0">${UI.escapeHtml(result.error || 'unknown')}</p>
+            <p style="font-size: 14px; margin-top: 12px">${hint}</p>
+            <p class="soft" style="font-size: 12px; margin-top: 8px">A continuación muestro el cache local (${localUsers.length} registro(s)) como referencia.</p>
+          </div>
+          ${Admin.users._renderTable(localUsers, reports, anonReports, 'cache local', isSupa)}
+        `;
+        return;
+      }
+
+      const users = (result.items || []).map(function(u) {
+        return {
+          uid: u.uid,
+          name: u.name || (u.email ? u.email.split('@')[0] : '—'),
+          email: u.email || '',
+          role: u.role || 'ciudadano',
+          createdAt: u.created_at || u.createdAt || null
+        };
+      });
 
       root.innerHTML = `
-        <div class="admin-content-head"><div><h2>Usuarios</h2><p>Cuentas registradas en el sistema · ${users.length} totales</p></div></div>
+        <div class="admin-content-head">
+          <div><h2>Usuarios</h2><p>Cuentas registradas · ${users.length} totales · fuente: <strong>${source}</strong></p></div>
+          <div class="actions">
+            <button class="btn btn-ghost btn-sm" id="users-refresh-btn">↻ Refrescar</button>
+          </div>
+        </div>
+        ${Admin.users._renderTable(users, reports, anonReports, source, isSupa)}
+      `;
+
+      const refreshBtn = document.getElementById('users-refresh-btn');
+      if (refreshBtn) refreshBtn.onclick = function() { Admin.users.render(root); };
+    },
+
+    /* Helper compartido · renderiza KPIs + tabla. Usado por el flujo normal
+       y por el error path (que pasa la fuente como 'cache local'). */
+    _renderTable(users, reports, anonReports, source, isSupa) {
+      const userStats = users.map(function(u) {
+        return Object.assign({}, u, {
+          reportsCount: reports.filter(function(r) { return r.user_id === u.uid; }).length
+        });
+      });
+      return `
         <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr))">
           <div class="kpi-card"><div class="kpi-value">${users.length}</div><div class="kpi-label">Total cuentas</div></div>
-          <div class="kpi-card"><div class="kpi-value">${users.filter(u => u.role === 'ciudadano').length}</div><div class="kpi-label">Ciudadanos</div></div>
-          <div class="kpi-card"><div class="kpi-value">${users.filter(u => u.role === 'admin').length}</div><div class="kpi-label">Administradores</div></div>
+          <div class="kpi-card"><div class="kpi-value">${users.filter(function(u){return u.role === 'ciudadano';}).length}</div><div class="kpi-label">Ciudadanos</div></div>
+          <div class="kpi-card"><div class="kpi-value">${users.filter(function(u){return u.role === 'admin';}).length}</div><div class="kpi-label">Administradores</div></div>
           <div class="kpi-card"><div class="kpi-value">${anonReports}</div><div class="kpi-label">Denuncias anónimas</div></div>
         </div>
         <div class="dash-card">
           <h4>Lista de usuarios</h4>
-          <table class="admin-table">
-            <thead><tr><th>UID</th><th>Nombre</th><th>Email</th><th>Rol</th><th>Denuncias</th><th>Creado</th></tr></thead>
-            <tbody>
-              ${userStats.map(u => `
-                <tr>
-                  <td class="mono">${UI.escapeHtml(u.uid)}</td>
-                  <td><strong>${UI.escapeHtml(u.name)}</strong></td>
-                  <td class="mono">${UI.escapeHtml(u.email)}</td>
-                  <td><span class="status-pill" data-status="${u.role === 'admin' ? 'in_progress' : 'received'}">${UI.escapeHtml(u.role)}</span></td>
-                  <td class="center">${u.reportsCount}</td>
-                  <td>${new Date(u.createdAt).toLocaleDateString('es-CO')}</td>
-                </tr>`).join('')}
-            </tbody>
-          </table>
+          ${users.length === 0 ? `
+            <div class="empty-state" style="padding: var(--s-6)">
+              <p>Aún no hay usuarios ${isSupa ? 'registrados en el server' : 'en el cache local'}.</p>
+            </div>
+          ` : `
+            <table class="admin-table">
+              <thead><tr><th>UID</th><th>Nombre</th><th>Email</th><th>Rol</th><th>Denuncias</th><th>Creado</th></tr></thead>
+              <tbody>
+                ${userStats.map(function(u) { return `
+                  <tr>
+                    <td class="mono" style="font-size: 11px">${UI.escapeHtml(u.uid)}</td>
+                    <td><strong>${UI.escapeHtml(u.name)}</strong></td>
+                    <td class="mono" style="font-size: 12px">${UI.escapeHtml(u.email)}</td>
+                    <td><span class="status-pill" data-status="${u.role === 'admin' ? 'in_progress' : 'received'}">${UI.escapeHtml(u.role)}</span></td>
+                    <td class="center">${u.reportsCount}</td>
+                    <td>${u.createdAt ? new Date(u.createdAt).toLocaleDateString('es-CO') : '—'}</td>
+                  </tr>`; }).join('')}
+              </tbody>
+            </table>
+          `}
         </div>
-        ${Backend.isSupabase() ? `
+        ${isSupa ? `
         <p class="soft" style="font-size: 12px; margin-top: 12px">
-          💡 Esta tabla muestra el cache local de usuarios. Para la lista real desde Supabase ve a
-          <a href="#/admin/diagnostico" style="color: var(--brand-deep); font-weight: 600">/admin/diagnostico</a>
-          (sección "Últimos 10 usuarios registrados"). Para promover un usuario a <code>admin</code>:
-          Supabase Dashboard → Table Editor → <code>users_profile</code> → cambia <code>role</code> a <code>admin</code>.
+          💡 Para promover un usuario a <code>admin</code>: Supabase Dashboard → Table Editor → <code>users_profile</code> → cambia <code>role</code> a <code>admin</code>.
+          La policy RLS solo permite leer esta tabla a quien ya es admin.
         </p>` : ''}
       `;
     }
