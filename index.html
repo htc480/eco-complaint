@@ -2520,6 +2520,20 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
   }
   window.addEventListener('error', function(e) {
     var msg = (e.message || 'unknown error');
+    /* Bug conocido de Leaflet/markercluster · cuando el contenedor del
+       mapa se elimina del DOM mientras hay animation frames pendientes,
+       Leaflet truena con "_leaflet_pos undefined" desde DomUtil.js.
+       Es ruido visual: el mapa ya está limpio, el callback huérfano
+       solo reporta lo que ya sabíamos (nodo muerto). NO escalar al
+       emergency-err panel · ya tenemos cleanup defensivo en
+       AdminViews.render y Router.resolve. */
+    var isLeafletGhost = /_leaflet_pos|_leaflet_id/.test(msg) ||
+      (e.filename && /leaflet|markercluster/i.test(e.filename));
+    if (isLeafletGhost) {
+      window.__diag('· leaflet ghost (suprimido): ' + msg.substring(0, 60));
+      e.preventDefault && e.preventDefault();
+      return true;  /* no propagar al handler default */
+    }
     if (e.filename) msg += '\nFile: ' + e.filename;
     if (e.lineno)   msg += '\nLine ' + e.lineno + ':' + (e.colno || 0);
     if (e.error && e.error.stack) msg += '\n\n' + String(e.error.stack).substring(0, 400);
@@ -2527,7 +2541,13 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
     window.__diag('✗ ERROR @ line ' + (e.lineno || '?'));
   });
   window.addEventListener('unhandledrejection', function(e) {
-    var msg = 'Promise rejection: ' + (e.reason ? (e.reason.message || e.reason) : 'unknown');
+    var raw = e.reason ? (e.reason.message || e.reason) : 'unknown';
+    /* Misma supresión para promesas que terminan con error Leaflet */
+    if (/_leaflet_pos|_leaflet_id/.test(String(raw))) {
+      e.preventDefault && e.preventDefault();
+      return true;
+    }
+    var msg = 'Promise rejection: ' + raw;
     if (e.reason && e.reason.stack) msg += '\n\n' + String(e.reason.stack).substring(0, 400);
     showErr(msg);
   });
@@ -9958,28 +9978,36 @@ const Admin = {
     renderHeatmap() {
       const reports = Admin.Stats.all().filter(r => r.location && r.location.lat);
       if (reports.length === 0 || typeof L === 'undefined') return;
-      setTimeout(() => {
+      /* Cancelar setTimeout pendiente de un renderHeatmap anterior · sin
+         esto, si dashboard.render se llama varias veces seguidas (por
+         reports:enriched debounce o navegación), múltiples setTimeouts
+         intentaban crear el mapa en el mismo contenedor simultáneamente. */
+      if (Admin._heatmapTimer) {
+        clearTimeout(Admin._heatmapTimer);
+        Admin._heatmapTimer = null;
+      }
+      Admin._heatmapTimer = setTimeout(() => {
+        Admin._heatmapTimer = null;
         const el = document.getElementById('dash-heatmap');
-        if (!el) return;
-        /* Si dashboard.render ya limpió Admin._heatmap aquí estamos OK,
-           pero si el setTimeout corre después de OTRO render rápido,
-           defensivo: cleanup mientras el contenedor existe. */
+        if (!el || !document.body.contains(el)) return;  /* nodo huérfano */
+        /* Cleanup defensivo final */
         if (Admin._heatmap) {
           try { Admin._heatmap.remove(); } catch (e) {}
           Admin._heatmap = null;
         }
-        const map = L.map('dash-heatmap', { scrollWheelZoom: false }).setView([4.5709, -74.2973], 5);
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM', maxZoom: 19 }).addTo(map);
-        const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
-        const bounds = [];
+        try {
+          const map = L.map('dash-heatmap', { scrollWheelZoom: false }).setView([4.5709, -74.2973], 5);
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM', maxZoom: 19 }).addTo(map);
+          const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
+          const bounds = [];
 
-        /* Clustering · si Leaflet.markercluster cargó (window.L.markerClusterGroup
-           existe), agrupa marcadores cercanos al hacer zoom out. Permite hasta
-           cientos de denuncias sin saturar visualmente ni afectar performance.
-           Si la lib no cargó (CDN falló), degradación elegante: marcadores
-           sueltos como antes. */
-        const useCluster = typeof L.markerClusterGroup === 'function';
-        const layer = useCluster
+          /* Clustering · si Leaflet.markercluster cargó (window.L.markerClusterGroup
+             existe), agrupa marcadores cercanos al hacer zoom out. Permite hasta
+             cientos de denuncias sin saturar visualmente ni afectar performance.
+             Si la lib no cargó (CDN falló), degradación elegante: marcadores
+             sueltos como antes. */
+          const useCluster = typeof L.markerClusterGroup === 'function';
+          const layer = useCluster
           ? L.markerClusterGroup({
               maxClusterRadius: 60,
               spiderfyOnMaxZoom: true,
@@ -10041,11 +10069,21 @@ const Admin = {
             try { map.invalidateSize(); } catch (e) {}
           }
         }, 300);
-        Admin._heatmap = map;
-        /* Bind clicks en últimas denuncias */
-        document.querySelectorAll('[data-radicado-recent]').forEach(tr => {
-          tr.onclick = () => Admin.reports.openDetail(tr.dataset.radicadoRecent);
-        });
+          Admin._heatmap = map;
+          /* Bind clicks en últimas denuncias */
+          document.querySelectorAll('[data-radicado-recent]').forEach(tr => {
+            tr.onclick = () => Admin.reports.openDetail(tr.dataset.radicadoRecent);
+          });
+        } catch (e) {
+          /* Bug conocido de Leaflet/markercluster con DOM huérfano · suprimimos
+             el crash sin escalar al emergency-err. El usuario ve el dashboard
+             sin mapa, pero el resto del admin funciona. */
+          console.warn('[renderHeatmap] suprimido:', e.message || e);
+          if (Admin._heatmap) {
+            try { Admin._heatmap.remove(); } catch (e2) {}
+            Admin._heatmap = null;
+          }
+        }
       }, 80);
     }
   },
@@ -12382,7 +12420,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.27.0', step: 'severity-rankings' });
+    Audit.log('app_init', 'system', null, { version: '0.27.1', step: 'leaflet-ghost-suppression' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12591,6 +12629,48 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.27.1 · supresión ghost de Leaflet + race renderHeatmap · 2026-05-26
+   El crash _leaflet_pos seguía apareciendo en producción incluso tras
+   v0.26.3-5 que limpiaban referencias. Causa raíz última:
+   markercluster usa requestAnimationFrame internos que NO se cancelan
+   en map.remove(). Si el RAF se programó antes del cleanup y se
+   ejecuta después de que el DOM cambió, calcula posiciones sobre
+   nodos huérfanos y trona. No es fixable en nuestro código sin parchar
+   la lib externa.
+
+   Estrategia · supresión defensiva sin romper diagnóstico real:
+
+   1 · window.addEventListener('error') captura el evento globalmente,
+       detecta '_leaflet_pos | _leaflet_id' en el mensaje O 'leaflet |
+       markercluster' en e.filename, e.preventDefault() + return true
+       para no escalarlo al emergency-err panel. Se loguea como
+       'leaflet ghost (suprimido)' en el diag panel para debug con
+       ?debug=1, pero invisible al usuario final.
+
+   2 · unhandledrejection captura el mismo error si llegó como
+       promise rejection.
+
+   3 · renderHeatmap usa Admin._heatmapTimer · clearTimeout pendiente
+       al inicio. Sin esto, si dashboard.render se llama varias veces
+       seguidas (reports:enriched debounced + auth:login refresh +
+       backfill terminó), múltiples setTimeouts de 80ms se acumulaban
+       intentando crear el mapa en el mismo contenedor.
+
+   4 · El bloque que crea L.map(...) ahora vive dentro de un try/catch
+       que limpia Admin._heatmap si algo truena dentro. La UI queda
+       sin mapa pero el resto del admin funciona.
+
+   5 · Verificación extra antes del L.map: document.body.contains(el)
+       impide ejecutar sobre nodos huérfanos (offsetParent solo
+       chequea display, esto chequea ancestría real).
+
+   Esto NO arregla el bug en markercluster · simplemente evita que
+   degrade la UX. El reporte de Leaflet sigue visible en consola
+   para debug (donde sí pertenece), pero el usuario no ve
+   'Error al iniciar' ni 'Script error'.
+
+   Versión 0.27.0 → 0.27.1 (patch).
+
    v0.27.0 · rankings por gravedad + coloreado por banda · 2026-05-26
    Dos vistas analíticas nuevas en el dashboard admin más coloreado
    semántico de las hbars existentes.
