@@ -3709,13 +3709,33 @@ const ReportsRepo = {
     if (Backend.isSupabase()) {
       const client = await Backend.client();
       if (!client) return null;
+      /* 1) Match exacto (caso normal · radicado con sufijo aleatorio
+            de v0.21.0+, copiado/pegado completo del correo). */
       const { data, error } = await client
         .from('reports_public').select('*').eq('radicado', radicado).maybeSingle();
-      if (error || !data) return null;
-      return this._fromRow(data);
+      if (!error && data) return this._fromRow(data);
+      /* 2) Prefix-match · compatibilidad retro con radicados antiguos
+            sin sufijo de verificador. Si el usuario busca
+            'ECO-20260525-334A-0002' y la fila real es
+            'ECO-20260525-334A-0002-A3', encontramos el match. */
+      if (!data && /^ECO-\d{8}-[0-9A-Z]+-\d{4}$/i.test(radicado)) {
+        const { data: list } = await client
+          .from('reports_public').select('*').ilike('radicado', radicado + '%').limit(2);
+        if (list && list.length === 1) return this._fromRow(list[0]);
+        /* Si hay >1 match ambiguo, no retornamos ninguno · el usuario
+           debe usar el radicado completo del correo. */
+      }
+      return null;
     }
-    const local = Persist.get('reports', []);
-    const r = local.find(x => x.radicado === radicado);
+    /* localStorage · mismo patrón */
+    const local = Persist.get('reports', []) || [];
+    let r = local.find(function(x) { return x.radicado === radicado; });
+    if (!r && /^ECO-\d{8}-[0-9A-Z]+-\d{4}$/i.test(radicado)) {
+      const matches = local.filter(function(x) {
+        return typeof x.radicado === 'string' && x.radicado.indexOf(radicado) === 0;
+      });
+      if (matches.length === 1) r = matches[0];
+    }
     if (!r) return null;
     return {
       radicado: r.radicado, delitos: r.delitos, band: r.band,
@@ -11876,7 +11896,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.25.1', step: 'spa-404-redirect' });
+    Audit.log('app_init', 'system', null, { version: '0.25.2', step: 'backfill-race-publiclookup-retro' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -11984,26 +12004,48 @@ function init() {
        backfill retroactivo de denuncias existentes sin location.department.
        Async · no bloquea el init. Al terminar, re-renderiza la vista admin
        si está activa para que las analíticas geográficas aparezcan. */
-    /* Version stamp del dataset geográfico activo · si cambia (nuevo
-       upload, sustitución de archivo), force re-backfill para que los
-       reports antiguos se reconcilien con la nueva nomenclatura. La
-       semántica oficial DANE difiere de Natural Earth en algunos
-       nombres (ej. "Bogota" → "Bogotá D.C."). */
+    /* Backfill geográfico con pub-sub · resuelve race condition:
+       en init(), ReportsRepo.refresh() y GeoLookup.load() corren en
+       paralelo. Si refresh() resolvía DESPUÉS de backfill(), el
+       Persist.set('reports', ...) de refresh sobrescribía el cache
+       enriquecido con datos del server SIN location.department.
+       Resultado: dashboard muestra "departamento aún no asignado".
+
+       Solución: el backfill se dispara cuando AMBAS condiciones se
+       cumplen: (a) GeoJSON cargó, y (b) hubo un refresh reciente
+       (o el cache local ya tiene reports en modo localStorage).
+       Bus.on('reports:refreshed') vuelve a disparar backfill cada
+       vez que llegan reports nuevos del server (auth:login también
+       dispara refresh). Idempotente: re-asigna solo si difiere. */
     var GEO_DATASET_VERSION = 'DANE-MGN-2025-v1';
-    GeoLookup.load().then(function(ok) {
-      if (!ok) return;
+    var _geoReady = false;
+    var _geoBackfillPending = !Backend.isSupabase();  /* en local · ya hay reports */
+    function _runGeoBackfill() {
+      if (!_geoReady || !_geoBackfillPending) return;
+      _geoBackfillPending = false;
       var lastVer = Persist.get('geo_dataset_version', null);
       var force = (lastVer !== GEO_DATASET_VERSION);
       GeoLookup.backfill({ force: force }).then(function(r) {
         if (r && r.ok) Persist.set('geo_dataset_version', GEO_DATASET_VERSION);
         if (r && (r.dept > 0 || r.muni > 0)) {
-          if (window.__diag) window.__diag('✓ geo backfill' + (force ? ' (forced)' : '') + ' · ' + r.dept + ' dept · ' + r.muni + ' muni');
+          diag('✓ geo backfill' + (force ? ' (forced)' : '') + ' · ' + r.dept + ' dept · ' + r.muni + ' muni');
           var route = Store.get().route || '';
           if (route === '/admin' || route === '/admin/denuncias') {
             try { AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
           }
         }
       });
+    }
+    GeoLookup.load().then(function(ok) {
+      if (!ok) return;
+      _geoReady = true;
+      _runGeoBackfill();
+    });
+    /* Cada refresh del server (init pipeline o re-login) habilita un
+       nuevo backfill. Esto cierra el race condition definitivamente. */
+    Bus.on('reports:refreshed', function() {
+      _geoBackfillPending = true;
+      _runGeoBackfill();
     });
 
     /* Cuando lleguen enrichments incrementales de Nominatim, refrescar
@@ -12063,6 +12105,52 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.25.2 · backfill race + consulta retro-compat · 2026-05-26
+   Auditoría funcional reveló dos bugs reales (de 16 hallazgos, 4 eran
+   falsos positivos verificados leyendo el código original):
+
+   1 · Race condition GeoLookup.backfill vs ReportsRepo.refresh
+   + En init() ambos corrían en paralelo. Si refresh() del server
+     resolvía DESPUÉS del backfill, sobrescribía el cache local con
+     reports SIN location.department, dejando el dashboard mostrando
+     'departamento aún no asignado' aunque los GeoJSON ya cargaban.
+   + Fix · pub-sub con dos flags (_geoReady y _geoBackfillPending).
+     El backfill se dispara cuando AMBAS están true. Bus.on('reports:
+     refreshed') vuelve a disparar backfill cada vez que llegan
+     reports nuevos del server (incluye el caso post-auth:login).
+     En modo localStorage, _geoBackfillPending arranca en true porque
+     el cache ya tiene los datos finales.
+
+   2 · Consulta pública con radicados antiguos sin sufijo verificador
+   + Reports anteriores a v0.21.0 tienen formato
+     ECO-AAAAMMDD-ART-NNNN (sin '-XX' de verificador). Si el usuario
+     usaba un link/correo viejo, .eq('radicado', ...) no encontraba
+     el match exacto cuando la fila real ya estaba con sufijo.
+     Resultado: mensaje 'Radicado no encontrado' confuso.
+   + Fix · ReportsRepo.publicLookup(radicado) ahora hace prefix-match
+     vía .ilike('radicado', radicado + '%') como fallback cuando
+     el match exacto falla Y el formato es el antiguo. Si hay
+     exactamente 1 coincidencia, la retorna. Si hay >1 ambigua,
+     no retorna (el usuario debe usar el radicado completo del
+     correo).
+   + Mismo patrón aplicado en modo localStorage (cache local).
+
+   Auditoría · hallazgos verificados como FALSOS POSITIVOS:
+   - Modal.confirm existe (línea 5666)
+   - Tree.selectOption SÍ persiste el draft (3 llamadas a Persist.set)
+   - Metrics.measureAsync captura t0 antes del await correctamente
+   - Backend.wakeup tiene timeout de 60s vía AbortController
+
+   Auditoría · hallazgos diferidos a iteración futura (no son bloqueantes):
+   - Admin.Stats.byDay O(n*m) · OK para volúmenes <10K
+   - GeoLookup._nominatimBusy race teórico · solo se manifiesta si
+     el callback tarda >1.2s
+   - UI.escapeHtml inconsistente en algunos labels de Tree (texto
+     definido por el sistema, no user input)
+   - Listeners Bus sin unsubscribe · solo afectaría hot-reload (Fase 5)
+
+   Versión 0.25.1 → 0.25.2 (patch).
+
    v0.25.1 · SPA fallback en GitHub Pages · 2026-05-26
    Fix de un bug que daba 404 cuando alguien accedía a un radicado
    por URL sin el '#' del hash routing (típicamente: tipear el URL
