@@ -1296,6 +1296,22 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
   transform: scale(1.08); z-index: 2;
   box-shadow: var(--sh-2);
 }
+
+/* Celda del admin · muestra score (Sev × Prob) y count de denuncias.
+   El score es la identidad numérica de la celda (siempre visible) y
+   el count es el dato dinámico que el admin viene a ver. */
+.admin-matrix-cell { flex-direction: column; gap: 2px; cursor: pointer; }
+.admin-matrix-cell .mc-score {
+  font-size: 11px; font-weight: 600; opacity: 0.75;
+  font-family: var(--font-mono); line-height: 1;
+}
+.admin-matrix-cell .mc-count {
+  font-size: 18px; font-weight: 700;
+  font-family: var(--font-display); line-height: 1;
+}
+.admin-matrix-cell .mc-count.is-zero { opacity: 0.35; font-weight: 500; }
+.admin-matrix-cell:hover { transform: scale(1.04); }
+.admin-matrix-cell[data-band="extremo"] .mc-score { opacity: 0.85; color: #FFE0E0; }
 .matrix-x-axis {
   display: grid; grid-template-columns: 18px repeat(5, 1fr); gap: 4px;
   margin-top: 6px;
@@ -3157,7 +3173,11 @@ const Persist = {
         alto:    ['anla@demo.co', 'car-regional@demo.co'],
         critico: ['fiscalia122@demo.co', 'anla@demo.co', 'car-regional@demo.co'],
         extremo: ['fiscalia122@demo.co', 'anla@demo.co', 'denuncias@minambiente.gov.co', 'policia-ambiental@demo.co', 'car-regional@demo.co'],
-        master_email: 'radicacion@Eco-Complaint.demo.co'
+        master_email: 'radicacion@Eco-Complaint.demo.co',
+        /* Lista de administradores de la plataforma que reciben copia
+           de TODAS las denuncias para supervisión interna. Distinto al
+           master_email (archivo) y a las autoridades por banda (externas). */
+        admin_notify: []
       });
     } else {
       /* Migración para usuarios con config legacy: completar lo que falta */
@@ -3166,6 +3186,7 @@ const Persist = {
       if (!cfg.bajo  || cfg.bajo.length  === 0) { cfg.bajo  = ['umata@demo.co']; changed = true; }
       if (!cfg.medio || cfg.medio.length === 0) { cfg.medio = ['car-regional@demo.co']; changed = true; }
       if (!cfg.master_email) { cfg.master_email = 'radicacion@Eco-Complaint.demo.co'; changed = true; }
+      if (!Array.isArray(cfg.admin_notify)) { cfg.admin_notify = []; changed = true; }
       if (changed) this.set('config.authorities', cfg);
     }
 
@@ -6928,13 +6949,19 @@ const Report = {
     const anchorArt = draft.delitos.find(a => delitos[a].sev === sevMax);
     const radicado = this.generateRadicado(anchorArt);
 
-    /* Resolver autoridades + master email */
+    /* Resolver autoridades + master email + lista de admins notificados */
     const cumulative = Authorities.cumulative(draft.band);
     const allEmails = new Set();
     cumulative.forEach(a => (a.emails || []).forEach(e => allEmails.add(e)));
-    const masterEmail = (Persist.get('config.authorities') || {}).master_email;
+    const authConfig = Persist.get('config.authorities') || {};
+    const masterEmail = authConfig.master_email;
     if (masterEmail) allEmails.add(masterEmail);
     const emailsArray = Array.from(allEmails);
+    /* Lista de admins · canal interno separado de las autoridades.
+       Filtramos los que ya están en emailsArray (master_email) para no
+       duplicar correo al mismo destinatario. */
+    const adminNotify = (Array.isArray(authConfig.admin_notify) ? authConfig.admin_notify : [])
+      .filter(function(e) { return e && !allEmails.has(e); });
 
     /* Captura la sesión activa antes de los enqueues para poder enviar
        confirmación al denunciante si tiene perfil (y la denuncia NO es
@@ -6969,6 +6996,22 @@ const Report = {
         to_name: session.name || 'Denunciante',
         is_reporter_copy: true
       }));
+    }
+
+    /* Notificación a administradores · canal interno SEPARADO del
+       master_email y de las autoridades externas. Útil para que el
+       equipo de la plataforma esté al tanto en tiempo real (supervisión
+       y validación de calidad). Si no hay admins configurados, no
+       hace nada. */
+    if (adminNotify.length > 0) {
+      const adminSubject = `[INTERNO · ${Risk.bandLabel(draft.band).toUpperCase()}] Nueva denuncia · ${radicado}`;
+      const adminBody = this.buildAdminEmailBody(draft, radicado, session);
+      adminNotify.forEach(function(email) {
+        Outbox.enqueue(email, adminSubject, adminBody, radicado, Object.assign({}, meta, {
+          to_name: 'Administrador',
+          is_admin_copy: true
+        }));
+      });
     }
 
     /* Disparar processQueue automáticamente solo si está configurado
@@ -7175,6 +7218,90 @@ const Report = {
     lines.push('---');
     lines.push('Eco-Complaint · Plataforma ciudadana de denuncia ambiental');
     lines.push('Ley 2111 de 2021 · Código Penal Colombiano');
+    return lines.join('\n');
+  },
+
+  /* Cuerpo del correo INTERNO para administradores de la plataforma.
+     Tono técnico, expone detalles que los admins necesitan para
+     supervisión (delitos, ubicación, evidencia, denunciante si aplica).
+     Incluye link al admin drawer del reporte para acción rápida. */
+  buildAdminEmailBody(draft, radicado, session) {
+    const delitos = Persist.get('delitos') || {};
+    const lines = [];
+    /* URL canónica al detalle del admin · /admin/denuncias?radicado=X
+       abre la tabla y dispara openDetail si está implementado el
+       lookup por query string. */
+    let basePath = location.pathname;
+    if (/\.[a-z0-9]+$/i.test(basePath)) basePath = basePath.replace(/\/[^/]*$/, '/');
+    if (basePath.charAt(basePath.length - 1) !== '/') basePath += '/';
+    const adminUrl = location.origin + basePath + '#/admin/denuncias?radicado=' + encodeURIComponent(radicado);
+    const consultaUrl = location.origin + basePath + '#/consulta?radicado=' + encodeURIComponent(radicado);
+
+    lines.push('NOTIFICACIÓN INTERNA · Eco-Complaint');
+    lines.push('Nueva denuncia radicada en la plataforma.');
+    lines.push('');
+    lines.push('═══════════════════════════════');
+    lines.push('RADICADO: ' + radicado);
+    lines.push('Banda:    ' + Risk.bandLabel(draft.band).toUpperCase() +
+               ' · score ' + draft.score + '/25 (Sev ' + draft.severity + ' × Prob ' + draft.probability + ')');
+    lines.push('Fecha:    ' + new Date().toLocaleString('es-CO'));
+    lines.push('═══════════════════════════════');
+    lines.push('');
+    lines.push('DELITOS IDENTIFICADOS');
+    if (draft.delitos && draft.delitos.length > 0) {
+      draft.delitos.forEach(function(a) {
+        const d = delitos[a];
+        if (d) lines.push('  • Art. ' + a + ' · ' + d.name + ' (severidad ' + d.sev + ')');
+      });
+    } else lines.push('  (ninguno registrado)');
+    lines.push('');
+
+    lines.push('UBICACIÓN');
+    if (draft.location) {
+      if (draft.location.lat) lines.push('  Coordenadas: ' + draft.location.lat.toFixed(6) + ', ' + draft.location.lng.toFixed(6));
+      if (draft.location.department) lines.push('  Departamento: ' + draft.location.department);
+      if (draft.location.municipio)  lines.push('  Municipio:    ' + draft.location.municipio);
+      if (draft.location.text)       lines.push('  Descripción:  ' + draft.location.text);
+      lines.push('  Fuente: ' + (draft.location.source || 'desconocida'));
+    } else lines.push('  No proporcionada');
+    lines.push('');
+
+    lines.push('EVIDENCIAS');
+    if (draft.evidence && draft.evidence.length > 0) {
+      lines.push('  Cantidad: ' + draft.evidence.length + ' archivo(s)');
+      draft.evidence.forEach(function(ev, i) {
+        lines.push('    ' + (i + 1) + '. ' + ev.name + ' (' + ev.type + ', ' + Math.round(ev.size / 1024) + ' KB)');
+        if (ev.description) lines.push('       "' + ev.description + '"');
+      });
+    } else lines.push('  Sin evidencias adjuntas');
+    lines.push('');
+
+    lines.push('DENUNCIANTE');
+    if (draft.isAnonymous) {
+      lines.push('  Anónima · sin asociación a cuenta');
+    } else if (session) {
+      lines.push('  Cuenta:  ' + (session.name || '(sin nombre)'));
+      lines.push('  Correo:  ' + (session.email || '—'));
+      lines.push('  UID:     ' + (session.uid || '—'));
+    } else {
+      lines.push('  Sin sesión activa al momento del envío');
+    }
+    lines.push('');
+
+    if (draft.reporter_description) {
+      lines.push('DESCRIPCIÓN ADICIONAL');
+      lines.push('  ' + draft.reporter_description.split('\n').join('\n  '));
+      lines.push('');
+    }
+
+    lines.push('ACCIONES');
+    lines.push('  Detalle en panel admin: ' + adminUrl);
+    lines.push('  Consulta pública:        ' + consultaUrl);
+    lines.push('');
+    lines.push('---');
+    lines.push('Este correo se envió automáticamente por estar tu dirección en la lista');
+    lines.push('"Administradores notificados" del panel de configuración. Para dejar de');
+    lines.push('recibirlo, edita /admin/config y quita tu correo de la lista.');
     return lines.join('\n');
   }
 };
@@ -9951,8 +10078,9 @@ const Admin = {
                       const score = s * p;
                       const band = Risk.band(score);
                       const count = grid[s + '_' + p] || 0;
-                      return `<div class="matrix-cell admin-matrix-cell" data-band="${band}" data-sev="${s}" data-prob="${p}" title="Sev ${s} × Prob ${p} · ${count} denuncia(s)">
-                        ${count > 0 ? `<strong style="font-size: 16px">${count}</strong>` : `<span style="opacity:.4">${score}</span>`}
+                      return `<div class="matrix-cell admin-matrix-cell" data-band="${band}" data-sev="${s}" data-prob="${p}" title="Severidad ${s} × Probabilidad ${p} = score ${score} · ${count} denuncia${count === 1 ? '' : 's'}">
+                        <span class="mc-score">${score}</span>
+                        <span class="mc-count${count === 0 ? ' is-zero' : ''}">${count}</span>
                       </div>`;
                     }).join('')}
                   </div>
@@ -10327,6 +10455,13 @@ const Admin = {
           <p class="soft" style="font-size: 14px; margin-bottom: 16px">Recibe copia de <strong>todas</strong> las denuncias, sin importar la banda. Es el archivo central de la plataforma.</p>
           <input class="input" id="cfg-master" value="${cfg.master_email || ''}" placeholder="radicacion@Eco-Complaint.demo.co">
         </div>
+        <div class="dash-card">
+          <h4>Administradores notificados</h4>
+          <p class="soft" style="font-size: 14px; margin-bottom: 12px">Lista de administradores de la plataforma que reciben copia <strong>interna</strong> de cada denuncia (separada del correo maestro y de las autoridades externas). Útil para supervisión y auditoría en tiempo real.</p>
+          <label class="label">Correos (uno por línea)</label>
+          <textarea class="input" id="cfg-admin-notify" rows="3" placeholder="admin1@dominio.co&#10;admin2@dominio.co">${(cfg.admin_notify || []).join('\n')}</textarea>
+          <div class="muted" style="font-size: 11px; margin-top: 6px">${(cfg.admin_notify || []).length} administrador(es) activo(s). Deja vacío para desactivar este canal.</div>
+        </div>
         ${bands.map(b => `
           <div class="dash-card">
             <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px">
@@ -10451,6 +10586,15 @@ const Admin = {
             const ta = document.querySelector(`[data-cfg-band="${b}"]`);
             newCfg[b] = ta.value.split('\n').map(s => s.trim()).filter(Boolean);
           });
+          /* Admin notify · lista de emails de admins que reciben copia
+             interna. Validación mínima: formato @ y al menos una letra
+             después del punto · evita basura accidental. */
+          const adminTa = document.getElementById('cfg-admin-notify');
+          if (adminTa) {
+            newCfg.admin_notify = adminTa.value.split('\n')
+              .map(s => s.trim())
+              .filter(function(s) { return s.length > 0 && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(s); });
+          }
           await ConfigRepo.set('authorities', newCfg);
           /* Contacto */
           const newContact = { ...contact };
@@ -11904,7 +12048,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.25.3', step: 'router-strip-query' });
+    Audit.log('app_init', 'system', null, { version: '0.26.0', step: 'matrix-score-count-admin-notify' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12113,6 +12257,48 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.0 · matriz score+count + notificación a admins · 2026-05-26
+
+   1 · Matriz de riesgo · score Y count en cada celda
+   + Antes: si count > 0 mostraba solo el count grande; si count === 0
+     mostraba solo el score en gris. Imposible saber a qué celda
+     corresponde un cluster de denuncias sin pasar el mouse para ver
+     el tooltip.
+   + Ahora: cada celda muestra siempre AMBOS:
+       - Score (Sev × Prob · 1-25) arriba en mono 11px, opacity 0.75
+       - Count en font display 18px bold debajo
+     Si count === 0, se atenúa (opacity 0.35) pero sigue visible.
+     Tooltip ahora también dice 'severidad N × probabilidad M = score X'.
+   + CSS nuevo: .admin-matrix-cell .mc-score y .mc-count con flex-column.
+
+   2 · Notificación interna a administradores por cada denuncia
+   + Nuevo campo config.authorities.admin_notify[] · lista de correos
+     de administradores que reciben copia INTERNA de cada denuncia.
+     Separado del master_email (archivo central) y de las autoridades
+     externas (UMATA, ANLA, etc).
+   + Migración automática en Persist.bootstrap · usuarios existentes
+     ven el campo nuevo con array vacío (no envía nada hasta que el
+     admin lo configure).
+   + UI en /admin/config · nuevo card "Administradores notificados"
+     con textarea (un correo por línea) y contador en vivo. Validación
+     mínima de formato email para evitar basura accidental.
+   + En Report.send · si adminNotify.length > 0, encola un email a
+     cada admin con subject '[INTERNO · BANDA] Nueva denuncia · X'
+     y body técnico que incluye:
+       - delitos identificados con artículo y severidad individual
+       - ubicación con departamento y municipio (DANE)
+       - evidencias con tamaño y descripción
+       - denunciante (cuenta + correo + uid · o 'anónima' explícita)
+       - descripción adicional si la hay
+       - link al admin drawer (/admin/denuncias?radicado=X)
+       - link a la consulta pública (compartible)
+       - footer explicando cómo darse de baja
+     meta.is_admin_copy = true · identifica el item en outbox.
+   + Filtro · admins que ya están en emailsArray (master_email) NO
+     reciben copia duplicada.
+
+   Versión 0.25.3 → 0.26.0 (minor · nueva feature visible).
+
    v0.25.3 · router despacha rutas con query string · 2026-05-26
    Bug crítico encontrado y reportado por el usuario después de la
    auditoría: cualquier ruta con query string (típicamente
