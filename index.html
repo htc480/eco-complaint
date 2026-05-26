@@ -9550,6 +9550,21 @@ const Admin = {
   /* ------ DASHBOARD ------ */
   dashboard: {
     render(root) {
+      /* Cleanup ANTES de reescribir el innerHTML · si Admin._heatmap
+         tiene un mapa Leaflet activo, su .remove() debe correr mientras
+         el contenedor DOM aún existe. Sin esto, después del innerHTML
+         el nodo se va y Leaflet truena con
+           Cannot read properties of undefined (reading '_leaflet_pos')
+         cuando intenta des-registrar layers/observers internos.
+         Igual hace cleanup del ResizeObserver si quedó suelto. */
+      if (Admin._heatmap) {
+        try { Admin._heatmap.remove(); } catch (e) { /* nodo ya pudo perderse */ }
+        Admin._heatmap = null;
+      }
+      if (Admin._heatmapRO) {
+        try { Admin._heatmapRO.disconnect(); } catch (e) {}
+        Admin._heatmapRO = null;
+      }
       const stats = Admin.Stats;
       const total = stats.all().length;
       const today = stats.today().length;
@@ -9704,9 +9719,15 @@ const Admin = {
       const reports = Admin.Stats.all().filter(r => r.location && r.location.lat);
       if (reports.length === 0 || typeof L === 'undefined') return;
       setTimeout(() => {
-        if (Admin._heatmap) { Admin._heatmap.remove(); Admin._heatmap = null; }
         const el = document.getElementById('dash-heatmap');
         if (!el) return;
+        /* Si dashboard.render ya limpió Admin._heatmap aquí estamos OK,
+           pero si el setTimeout corre después de OTRO render rápido,
+           defensivo: cleanup mientras el contenedor existe. */
+        if (Admin._heatmap) {
+          try { Admin._heatmap.remove(); } catch (e) {}
+          Admin._heatmap = null;
+        }
         const map = L.map('dash-heatmap', { scrollWheelZoom: false }).setView([4.5709, -74.2973], 5);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM', maxZoom: 19 }).addTo(map);
         const bandColors = { bajo: '#4FCE92', medio: '#F5B344', alto: '#F47D6F', critico: '#DC4545', extremo: '#8B1A1A' };
@@ -9768,9 +9789,18 @@ const Admin = {
         });
         if (useCluster) map.addLayer(layer);
 
-        if (bounds.length > 0) map.fitBounds(bounds, { padding: [40, 40], maxZoom: 12 });
-        map.invalidateSize();
-        setTimeout(function() { try { map.invalidateSize(); } catch (e) {} }, 300);
+        if (bounds.length > 0) {
+          try { map.fitBounds(bounds, { padding: [40, 40], maxZoom: 12 }); } catch (e) {}
+        }
+        try { map.invalidateSize(); } catch (e) {}
+        /* invalidateSize tardío defensivo · si para este momento el
+           dashboard se re-renderizó y este map ya no es Admin._heatmap,
+           no hagas nada (el map nuevo ya tiene su propio invalidate). */
+        setTimeout(function() {
+          if (Admin._heatmap === map) {
+            try { map.invalidateSize(); } catch (e) {}
+          }
+        }, 300);
         Admin._heatmap = map;
         /* Bind clicks en últimas denuncias */
         document.querySelectorAll('[data-radicado-recent]').forEach(tr => {
@@ -12088,7 +12118,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.2', step: 'anon-rls-fallback' });
+    Audit.log('app_init', 'system', null, { version: '0.26.3', step: 'leaflet-cleanup-fix' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12297,6 +12327,35 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.3 · fix Leaflet crash al re-renderizar dashboard · 2026-05-26
+   Bug reportado · al iniciar la app salía:
+     ⚠ Eco-Complaint · Error al iniciar · Script error.
+     DomUtil.js:247 Uncaught TypeError: Cannot read properties of
+     undefined (reading '_leaflet_pos')
+
+   Causa raíz · Admin.dashboard.render hacía:
+     root.innerHTML = '...'        // borra el div #dash-heatmap viejo
+     this.renderHeatmap();          // setTimeout(80ms)
+       └─ Admin._heatmap.remove()   // ya muy tarde · nodo eliminado
+   Leaflet (especialmente con markerCluster) mantiene MutationObservers
+   y referencias internas a nodos DOM. Cuando .remove() se ejecuta
+   contra un mapa cuyo contenedor ya fue limpiado por innerHTML, el
+   teardown lee posiciones (_leaflet_pos) de elementos que ya no
+   existen y revienta.
+
+   Fix · cleanup ANTES del innerHTML:
+   + dashboard.render ahora llama Admin._heatmap.remove() (con
+     try/catch defensivo) y limpia Admin._heatmapRO al INICIO de la
+     función, antes de tocar root.innerHTML. El nodo DOM todavía
+     existe en ese punto y Leaflet puede limpiar sus listeners.
+   + Cleanup duplicado defensivo en renderHeatmap por si el setTimeout
+     llega después de otro re-render rápido (debounce reports:enriched).
+   + map.fitBounds y map.invalidateSize envueltos en try/catch.
+   + setTimeout tardío de invalidateSize verifica Admin._heatmap===map
+     antes de operar · si para entonces hay un map nuevo, no hace nada.
+
+   Versión 0.26.2 → 0.26.3 (patch).
+
    v0.26.2 · fallback graceful si RLS rechaza INSERT anónimo · 2026-05-26
    Bug reportado · tras v0.26.1, el usuario seguía viendo error al
    enviar denuncias anónimas, pero ahora con mensaje distinto:
