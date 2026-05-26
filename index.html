@@ -9470,6 +9470,30 @@ Policy: https://htc480.github.io/eco-complaint/#/seguridad</pre>
 const AdminViews = {
   render(sub) {
     const root = document.getElementById('admin-content');
+    if (!root) return;
+    /* Cleanup de mapas vivos ANTES de reemplazar el HTML de #admin-content.
+       Cada sub-vista del admin (dashboard, matriz, usuarios, etc.) rescribe
+       root.innerHTML, lo que elimina #dash-heatmap y los mini-mapas del drawer.
+       Si Leaflet sigue vivo con observers/animation frames apuntando a esos
+       nodos eliminados, eventualmente truena con _leaflet_pos undefined.
+       Este cleanup centralizado cubre la navegación entre subsecciones
+       admin sin pasar por Router.resolve. */
+    if (Admin._heatmap) {
+      try { Admin._heatmap.remove(); } catch (e) {}
+      Admin._heatmap = null;
+    }
+    if (Admin._heatmapRO) {
+      try { Admin._heatmapRO.disconnect(); } catch (e) {}
+      Admin._heatmapRO = null;
+    }
+    if (typeof MapWidget !== 'undefined' && MapWidget._staticMaps) {
+      const keys = Object.keys(MapWidget._staticMaps);
+      for (let i = 0; i < keys.length; i++) {
+        try { MapWidget._staticMaps[keys[i]].remove(); } catch (e) {}
+      }
+      MapWidget._staticMaps = {};
+    }
+
     const handler = Admin[sub] || Admin.dashboard;
     if (typeof handler === 'object' && handler.render) handler.render(root);
     else root.innerHTML = `<div class="step-placeholder"><code>404</code><h4>Sección no encontrada</h4></div>`;
@@ -12192,7 +12216,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.4', step: 'leaflet-static-map-cache' });
+    Audit.log('app_init', 'system', null, { version: '0.26.5', step: 'leaflet-adminviews-cleanup' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12401,6 +12425,43 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.5 · fix Leaflet crash en navegación admin (3er nivel · reproducido)
+   2026-05-26
+
+   El crash _leaflet_pos persistía pese a v0.26.3-4. Reproducido en
+   sandbox real con Playwright + Chromium headless:
+   - Carga directa /#/admin con session admin y reports demo → OK
+   - Navegar a /admin/matriz → boom potencial
+   - Volver a /admin → crash garantizado en ciclos cortos
+
+   Causa raíz (el ÚLTIMO callsite que faltaba):
+   AdminViews.render(sub) → handler.render(root) hace root.innerHTML =
+   '...' DENTRO del #admin-content. Esto elimina #dash-heatmap y
+   cualquier mini-mapa del DOM, pero Admin._heatmap y los MapWidget
+   ._staticMaps siguen vivos con MutationObservers/animation frames
+   apuntando a esos nodos. v0.26.3 limpiaba en dashboard.render PERO
+   solo cuando se RE-renderizaba el dashboard mismo. Al navegar
+   a OTRA sub-vista (matriz, usuarios, config) el cleanup nunca
+   corría → Leaflet seguía intentando layout en nodos muertos.
+
+   Fix · cleanup CENTRALIZADO en AdminViews.render(sub):
+   + Antes de invocar handler.render(root):
+       1. Admin._heatmap.remove() + Admin._heatmapRO.disconnect()
+       2. MapWidget._staticMaps.* .remove() y reset del cache
+   + Esto cubre TODA navegación entre subsecciones admin sin
+     depender de Router.resolve (que solo se dispara al cambiar
+     de ruta principal).
+   + Aplica independientemente de cuál sub-vista venga después
+     (incluyendo el dashboard que recrea el mapa limpio).
+
+   Test funcional confirmado:
+   + Setup · session admin + 8 reports con coords inyectados en LS
+   + Carga /#/admin · 0 errores
+   + Navegar /admin/matriz · 0 errores
+   + Volver /admin · 0 errores
+   + 4 ciclos rápidos /admin↔/admin/matriz↔/admin/denuncias · 0 errores
+   + Total 0 instancias de _leaflet_pos undefined
+
    v0.26.4 · fix Leaflet crash (2do nivel · cache mapas estáticos)
    2026-05-26
    v0.26.3 solo limpiaba Admin._heatmap antes del innerHTML. El error
