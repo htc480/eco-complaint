@@ -67,7 +67,10 @@
 <meta property="og:description" content="Plataforma ciudadana para denunciar delitos ambientales en Colombia bajo la Ley 2111 de 2021. Árbol jurídico + modelo de riesgo CONESA + direccionamiento automático a autoridades.">
 <meta property="og:site_name" content="Eco-Complaint">
 <meta property="og:locale" content="es_CO">
-<!-- TODO: actualizar al desplegar -->
+<!-- og:url y og:image se reescriben en runtime por patchOpenGraphUrls()
+     usando location.origin + pathname cuando se detecta el placeholder
+     [USUARIO]. Para anular el reescrito, edita estos valores con la
+     URL absoluta deseada (sin [USUARIO]). -->
 <meta property="og:url" content="https://[USUARIO].github.io/Eco-Complaint/">
 <meta property="og:image" content="https://[USUARIO].github.io/Eco-Complaint/og-cover.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -2272,6 +2275,73 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
 .skeleton-block { min-height: 120px; }
 
 /* ============================================================
+   14B · MIS DENUNCIAS · vista del ciudadano (/mis-denuncias)
+   ============================================================ */
+.mine-kpi-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin-bottom: var(--s-4); }
+.mine-filters { margin-top: var(--s-2); }
+.mine-filters .filter-band-chip.active { background: var(--brand-tint); color: var(--brand-deep); border-color: var(--brand); }
+.mine-filters .filter-band-chip { cursor: pointer; }
+.mine-table-wrap { overflow-x: auto; }
+.mine-table .mine-row-actions { display: flex; gap: 6px; justify-content: center; white-space: nowrap; }
+.mine-table .mine-row-actions .btn-sm { padding: 4px 10px; font-size: 12px; }
+@media (max-width: 720px) {
+  .mine-table thead { display: none; }
+  .mine-table, .mine-table tbody, .mine-table tr, .mine-table td { display: block; width: 100%; }
+  .mine-table tr {
+    background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--r-md);
+    margin-bottom: var(--s-3); padding: var(--s-3);
+  }
+  .mine-table td { border: none; padding: 4px 0; font-size: 14px; }
+  .mine-table td::before { content: attr(data-label); display: block; font-size: 11px; color: var(--text-soft); text-transform: uppercase; letter-spacing: 0.05em; }
+  .mine-table .mine-row-actions { justify-content: flex-start; margin-top: var(--s-2); }
+}
+
+/* ============================================================
+   14C · MI PERFIL · vista del usuario autenticado (/mi-perfil)
+   ============================================================ */
+.profile-card {
+  background: var(--bg-card); border: 1px solid var(--line);
+  border-radius: var(--r-xl); padding: var(--s-6);
+  margin-bottom: var(--s-5);
+}
+.profile-head {
+  display: flex; gap: var(--s-4); align-items: center;
+  padding-bottom: var(--s-4); border-bottom: 1px solid var(--line); margin-bottom: var(--s-4);
+}
+.profile-avatar {
+  width: 64px; height: 64px; border-radius: 50%;
+  background: var(--brand-tint); color: var(--brand-deep);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 24px; font-weight: 700; font-family: var(--font-display);
+  flex-shrink: 0;
+}
+.profile-head-info { flex: 1; min-width: 0; }
+.profile-name-row {
+  display: flex; gap: var(--s-3); align-items: center; flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.profile-name-row h3 { margin: 0; font-size: var(--t-22); }
+.profile-edit-row {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+  padding: var(--s-3); background: var(--bg-subtle);
+  border-radius: var(--r-md); margin-bottom: var(--s-4);
+}
+.profile-edit-row .input { flex: 1; min-width: 180px; }
+.profile-meta-grid {
+  display: grid; gap: var(--s-3);
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+}
+.profile-meta-cell .lbl { font-size: 11px; text-transform: uppercase; color: var(--text-muted); letter-spacing: 0.06em; margin-bottom: 2px; }
+.profile-meta-cell .val { color: var(--text); font-size: var(--t-14); }
+.profile-stats-grid {
+  display: grid; gap: var(--s-3);
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  margin-bottom: var(--s-5);
+}
+.profile-stats-grid .kpi-value-text { font-size: var(--t-22); font-weight: 700; color: var(--brand-deep); font-family: var(--font-display); }
+.profile-actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }
+
+/* ============================================================
    15 · UTILIDADES
    ============================================================ */
 .muted { color: var(--text-muted); }
@@ -2553,10 +2623,10 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
       <div class="consulta-card">
         <label class="label" for="consulta-input">Número de radicado</label>
         <div class="consulta-input-row">
-          <input class="input mono" id="consulta-input" placeholder="ECO-20260510-330A-0001" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <input class="input mono" id="consulta-input" placeholder="ECO-20260510-330A-0001-A3" autocomplete="off" autocapitalize="characters" spellcheck="false">
           <button class="btn btn-primary btn-lg" id="consulta-search-btn">Consultar</button>
         </div>
-        <p class="muted" style="font-size: 12px; margin-top: 8px">Formato: <code>ECO-AAAAMMDD-{artículo}-{secuencia}</code></p>
+        <p class="muted" style="font-size: 12px; margin-top: 8px">Formato: <code>ECO-AAAAMMDD-{artículo}-{secuencia}-{verificador}</code></p>
       </div>
 
       <div id="consulta-result"></div>
@@ -2851,23 +2921,14 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
   <!-- MIS DENUNCIAS (requiere login) -->
   <section class="view" id="view-citizen-mine" data-route="/mis-denuncias">
     <div class="container">
-      <div class="admin-content-head">
-        <div>
-          <h2>Mis denuncias</h2>
-          <p>Aquí podrás ver el estado de cada reporte que has enviado.</p>
-        </div>
-      </div>
-      <div class="card">
-        <div class="empty-state">
-          <div class="empty-state-icon">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          </div>
-          <h4>Aún no has hecho ninguna denuncia</h4>
-          <p>Cuando reportes algo, aparecerá aquí con su estado.</p>
-          <div class="spacer-4"></div>
-          <a class="btn btn-primary" href="#/denunciar">Hacer mi primera denuncia</a>
-        </div>
-      </div>
+      <div id="mine-container"></div>
+    </div>
+  </section>
+
+  <!-- MI PERFIL · cuenta del ciudadano · datos + estadísticas + ARCO -->
+  <section class="view" id="view-profile" data-route="/mi-perfil">
+    <div class="container-narrow">
+      <div id="profile-container"></div>
     </div>
   </section>
 
@@ -4832,6 +4893,7 @@ const Router = {
     { path: '/denunciar/revision',   view: 'view-review' },
     { path: '/denunciar/enviado',    view: 'view-sent' },
     { path: '/mis-denuncias',        view: 'view-citizen-mine',   requires: 'session' },
+    { path: '/mi-perfil',            view: 'view-profile',        requires: 'session' },
     { path: '/admin',                view: 'view-admin',          requires: 'admin' },
     { path: '/admin/denuncias',      view: 'view-admin',          requires: 'admin', adminSub: 'reports' },
     { path: '/admin/matriz',         view: 'view-admin',          requires: 'admin', adminSub: 'matrix'  },
@@ -4844,7 +4906,21 @@ const Router = {
     { path: '/privacidad',           view: 'view-privacidad' },
     { path: '/seguridad',            view: 'view-seguridad' }
   ],
+  _authReady: false,
+  _pendingRoute: null,
+
   init() { window.addEventListener('hashchange', () => this.resolve()); this.resolve(); },
+
+  /* Llamado por init() tras Auth.restore() · destraba rutas protegidas
+     que quedaron en hold durante el cold start. */
+  authReady() {
+    this._authReady = true;
+    if (this._pendingRoute) {
+      this._pendingRoute = null;
+      this.resolve();
+    }
+  },
+
   navigate(path) { window.location.hash = '#' + path; },
   resolve() {
     const hash = (window.location.hash || '#/').slice(1);
@@ -4869,6 +4945,18 @@ const Router = {
     }
     const route = this.routes.find(r => r.path === hash) || { path: hash, view: 'view-404' };
 
+    /* Race condition fix · Auth.restore() es async y puede no haber resuelto
+       todavía cuando el primer resolve() corre al hacer reload directo en
+       /mis-denuncias, /mi-perfil o /admin/*. Si la ruta requiere sesión y aún
+       no hay session pero Auth.restore() está pendiente, guardamos la ruta
+       intencionada para reintentarla cuando termine restore (init() lo hace
+       después del then de Auth.restore). En su lugar de redirigir, mostramos
+       skeleton hasta que la auth resuelva o expire el timeout. */
+    if (route.requires && !this._authReady && !Auth.current()) {
+      this._pendingRoute = hash;
+      Skeleton.show();
+      return;
+    }
     if (route.requires === 'session' && !Auth.current()) { Toast.show('Inicia sesión para continuar', 'error'); return this.navigate('/iniciar-sesion'); }
     if (route.requires === 'admin'   && !Auth.isAdmin()) { Toast.show('Esta sección requiere cuenta administrativa', 'error'); return this.navigate('/'); }
 
@@ -4900,6 +4988,8 @@ const Router = {
     if (route.view === 'view-login')          UI.updateAuthBackendInfo();
     if (route.view === 'view-privacidad')     Privacidad.render();
     if (route.view === 'view-seguridad')      Seguridad.render();
+    if (route.view === 'view-citizen-mine')   MyReports.render();
+    if (route.view === 'view-profile')        Profile.render();
 
     Store.set({ route: hash });
     Audit.log('navigate', 'route', hash);
@@ -6453,7 +6543,21 @@ const Report = {
     const counter = (Persist.get('report_counter', 0) || 0) + 1;
     Persist.set('report_counter', counter);
     const seq4 = String(counter).padStart(4, '0');
-    return `ECO-${yyyymmdd}-${anchorArt}-${seq4}`;
+    /* Sufijo aleatorio de 2 chars hex · evita colisión si dos envíos
+       paralelos leen el mismo counter antes de que el primero escriba
+       (read-modify-write no atómico en localStorage). El counter sigue
+       siendo monotónicamente creciente; el sufijo es solo desambiguador.
+       Espacio del sufijo: 256 valores · suficiente para el throughput
+       de la plataforma (rate limit es 10 envíos/hora por dispositivo). */
+    let suffix;
+    if (window.crypto && crypto.getRandomValues) {
+      const arr = new Uint8Array(1);
+      crypto.getRandomValues(arr);
+      suffix = arr[0].toString(16).toUpperCase().padStart(2, '0');
+    } else {
+      suffix = Math.floor(Math.random() * 256).toString(16).toUpperCase().padStart(2, '0');
+    }
+    return `ECO-${yyyymmdd}-${anchorArt}-${seq4}-${suffix}`;
   },
 
   /* Envío async · STEP-104 · ahora pasa por ReportsRepo que decide
@@ -8034,6 +8138,377 @@ const Contact = {
       window.location.href = mailto;
       Toast.show('Abriendo tu app de correo...');
     };
+  }
+};
+
+/* === I.20-bis · MyReports · vista /mis-denuncias del ciudadano =====
+   Lista las denuncias asociadas al user_id actual (no anónimas).
+   Filtros: por estado y por banda. Cada fila enlaza a la consulta
+   pública (timeline) y permite descargar el PDF del radicado.
+   Si el backend es Supabase, refresca el cache primero para asegurar
+   la lista más reciente cross-device. */
+const MyReports = {
+  state: { filterStatus: 'all', filterBand: 'all' },
+
+  async render() {
+    const root = document.getElementById('mine-container');
+    if (!root) return;
+    const session = Auth.current();
+    if (!session) { Router.navigate('/iniciar-sesion'); return; }
+
+    /* Skeleton intermedio mientras refrescamos */
+    root.innerHTML = '<div class="card"><p class="muted center" style="padding: var(--s-8)">Cargando tus denuncias…</p></div>';
+
+    if (Backend.isSupabase()) {
+      try { await ReportsRepo.refresh(); } catch (e) { /* cache local sirve */ }
+    }
+
+    const all = (Persist.get('reports', []) || []).filter(function(r) {
+      return r.user_id === session.uid && !r.is_anonymous;
+    });
+    all.sort(function(a, b) { return (b.created_at || '').localeCompare(a.created_at || ''); });
+
+    if (all.length === 0) {
+      root.innerHTML = `
+        <div class="admin-content-head"><div>
+          <h2>Mis denuncias</h2>
+          <p>Aquí podrás ver el estado de cada reporte que has enviado.</p>
+        </div></div>
+        <div class="card">
+          <div class="empty-state">
+            <div class="empty-state-icon">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            </div>
+            <h4>Aún no has hecho ninguna denuncia</h4>
+            <p>Cuando reportes algo identificado con tu cuenta, aparecerá aquí con su estado.<br>Las denuncias anónimas no se muestran aquí porque no son atribuibles a ti.</p>
+            <div class="spacer-4"></div>
+            <a class="btn btn-primary" href="#/denunciar">Hacer mi primera denuncia</a>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    /* KPIs */
+    const kpi = {
+      total: all.length,
+      received: all.filter(function(r) { return r.status === 'received'; }).length,
+      in_progress: all.filter(function(r) { return r.status === 'in_progress' || r.status === 'triaged'; }).length,
+      resolved: all.filter(function(r) { return r.status === 'resolved'; }).length
+    };
+
+    /* Aplica filtros */
+    const filtered = all.filter(function(r) {
+      if (MyReports.state.filterStatus !== 'all' && r.status !== MyReports.state.filterStatus) return false;
+      if (MyReports.state.filterBand !== 'all' && r.band !== MyReports.state.filterBand) return false;
+      return true;
+    });
+
+    const bands = ['bajo', 'medio', 'alto', 'critico', 'extremo'];
+    const fs = MyReports.state.filterStatus;
+    const fb = MyReports.state.filterBand;
+
+    const rows = filtered.map(function(r) {
+      const delitos = Persist.get('delitos') || {};
+      const anchorArt = r.delitos && r.delitos[0];
+      const delitoName = (anchorArt && delitos[anchorArt]) ? delitos[anchorArt].name : (anchorArt || '—');
+      const created = r.created_at ? new Date(r.created_at).toLocaleDateString('es-CO', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
+      return `
+        <tr>
+          <td class="mono"><strong>${UI.escapeHtml(r.radicado)}</strong></td>
+          <td>${created}</td>
+          <td><span class="band-pill" data-band="${UI.escapeHtml(r.band)}">${Risk.bandLabel(r.band)}</span></td>
+          <td><span class="status-pill" data-status="${UI.escapeHtml(r.status)}">${PublicLookup.statusLabel(r.status)}</span></td>
+          <td>${UI.escapeHtml(delitoName)}</td>
+          <td class="mine-row-actions">
+            <a class="btn btn-soft btn-sm" href="#/consulta?radicado=${encodeURIComponent(r.radicado)}" title="Ver timeline público">Ver</a>
+            <button class="btn btn-ghost btn-sm mine-pdf-btn" data-radicado="${UI.escapeHtml(r.radicado)}" title="Descargar PDF">PDF</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    root.innerHTML = `
+      <div class="admin-content-head">
+        <div>
+          <h2>Mis denuncias</h2>
+          <p>Reportes radicados desde esta cuenta · ${all.length} en total</p>
+        </div>
+        <div class="actions">
+          <a class="btn btn-primary btn-sm" href="#/denunciar">Nueva denuncia</a>
+        </div>
+      </div>
+
+      <div class="kpi-grid mine-kpi-grid">
+        <div class="kpi-card"><div class="kpi-value">${kpi.total}</div><div class="kpi-label">Total</div></div>
+        <div class="kpi-card"><div class="kpi-value">${kpi.received}</div><div class="kpi-label">Recibidas</div></div>
+        <div class="kpi-card"><div class="kpi-value">${kpi.in_progress}</div><div class="kpi-label">En proceso</div></div>
+        <div class="kpi-card"><div class="kpi-value">${kpi.resolved}</div><div class="kpi-label">Resueltas</div></div>
+      </div>
+
+      <div class="filters-bar mine-filters">
+        <div class="filter-group">
+          <label class="label" for="mine-filter-status">Estado</label>
+          <select class="input" id="mine-filter-status">
+            <option value="all"${fs==='all'?' selected':''}>Todos</option>
+            <option value="received"${fs==='received'?' selected':''}>Recibida</option>
+            <option value="triaged"${fs==='triaged'?' selected':''}>Triada</option>
+            <option value="in_progress"${fs==='in_progress'?' selected':''}>En investigación</option>
+            <option value="resolved"${fs==='resolved'?' selected':''}>Resuelta</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label class="label">Banda de riesgo</label>
+          <div class="filter-bands">
+            <button class="filter-band-chip${fb==='all'?' active':''}" data-band="all">Todas</button>
+            ${bands.map(function(b){ return `<button class="filter-band-chip${fb===b?' active':''}" data-band="${b}">${Risk.bandLabel(b)}</button>`; }).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="dash-card mine-table-wrap">
+        ${filtered.length === 0
+          ? `<div class="empty-state" style="padding: var(--s-8)"><h4>Sin resultados</h4><p>Ninguna denuncia coincide con estos filtros.</p></div>`
+          : `<table class="admin-table mine-table">
+              <thead>
+                <tr><th>Radicado</th><th>Fecha</th><th>Banda</th><th>Estado</th><th>Delito principal</th><th class="center">Acciones</th></tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>`}
+      </div>
+
+      <div class="info-card-soft" style="margin-top: var(--s-6)">
+        <p style="font-size: 13px; margin: 0"><strong>💡 Consejo:</strong> el botón <em>Ver</em> abre la consulta pública (sin login), que es lo mismo que ven las autoridades cuando comparten el radicado. Si tu denuncia fue anónima, no aparecerá aquí.</p>
+      </div>
+    `;
+
+    /* Bind: filtros */
+    const sel = document.getElementById('mine-filter-status');
+    if (sel) sel.onchange = function() {
+      MyReports.state.filterStatus = sel.value;
+      MyReports.render();
+    };
+    document.querySelectorAll('.mine-filters .filter-band-chip').forEach(function(chip) {
+      chip.onclick = function() {
+        MyReports.state.filterBand = chip.dataset.band;
+        MyReports.render();
+      };
+    });
+
+    /* Bind: PDF buttons */
+    document.querySelectorAll('.mine-pdf-btn').forEach(function(btn) {
+      btn.onclick = function() {
+        const radicado = btn.dataset.radicado;
+        const report = (Persist.get('reports', []) || []).find(function(r) { return r.radicado === radicado; });
+        if (!report) { Toast.show('No encontramos la denuncia', 'error'); return; }
+        if (typeof PdfGen === 'undefined' || !PdfGen.downloadReport) {
+          Toast.show('PDF no disponible · jsPDF no cargó', 'error');
+          return;
+        }
+        PdfGen.downloadReport(report);
+      };
+    });
+
+    Audit.log('mine_view', 'session', session.uid, { count: all.length, filtered: filtered.length });
+  }
+};
+
+/* === I.20-ter · PROFILE · vista /mi-perfil del usuario autenticado =====
+   Información de cuenta + estadísticas de denuncias propias + acciones
+   directas: editar nombre, cambiar contraseña (solo Supabase), enlace a
+   Habeas Data y a Mis denuncias, cerrar sesión. */
+const Profile = {
+  render() {
+    const root = document.getElementById('profile-container');
+    if (!root) return;
+    const session = Auth.current();
+    if (!session) { Router.navigate('/iniciar-sesion'); return; }
+
+    /* Estadísticas de denuncias propias */
+    const all = (Persist.get('reports', []) || []).filter(function(r) {
+      return r.user_id === session.uid && !r.is_anonymous;
+    });
+    const total = all.length;
+    const resolved = all.filter(function(r) { return r.status === 'resolved'; }).length;
+    const bandsCount = {};
+    all.forEach(function(r) { bandsCount[r.band] = (bandsCount[r.band] || 0) + 1; });
+    const topBandEntry = Object.entries(bandsCount).sort(function(a, b) { return b[1] - a[1]; })[0];
+    const topBand = topBandEntry ? topBandEntry[0] : null;
+    const dates = all.map(function(r) { return r.created_at; }).filter(Boolean).sort();
+    const firstDate = dates[0] ? new Date(dates[0]).toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' }) : '—';
+    const lastDate = dates[dates.length - 1] ? new Date(dates[dates.length - 1]).toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' }) : '—';
+
+    const initials = (session.name || session.email || '?').split(' ').map(function(s) { return s[0]; }).slice(0, 2).join('').toUpperCase();
+    const createdAt = session.createdAt ? new Date(session.createdAt).toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' }) : '—';
+    const roleLabel = session.role === 'admin' ? 'Administrador' : 'Ciudadano';
+    const backendLabel = Backend.isSupabase() ? 'Supabase' : 'Local (este navegador)';
+
+    root.innerHTML = `
+      <div class="page-head" style="padding-bottom: var(--s-4)">
+        <span class="pill">Mi cuenta</span>
+        <h1>${UI.escapeHtml(session.name)}</h1>
+        <p>Tus datos de cuenta, tus estadísticas y las acciones que la Ley 1581 te garantiza sobre tu información personal.</p>
+      </div>
+
+      <div class="profile-card">
+        <div class="profile-head">
+          <div class="profile-avatar">${UI.escapeHtml(initials)}</div>
+          <div class="profile-head-info">
+            <div class="profile-name-row">
+              <h3 id="profile-name-display">${UI.escapeHtml(session.name)}</h3>
+              <button class="btn btn-ghost btn-sm" id="profile-edit-name-btn" aria-label="Editar nombre">Editar</button>
+            </div>
+            <p class="mono soft" style="font-size: 13px">${UI.escapeHtml(session.email)}</p>
+            <p class="soft" style="font-size: 12px"><span class="status-pill" data-status="${session.role==='admin'?'in_progress':'received'}">${roleLabel}</span> · Backend: <strong>${backendLabel}</strong></p>
+          </div>
+        </div>
+
+        <div id="profile-name-editor" class="profile-edit-row" style="display:none">
+          <input class="input" type="text" id="profile-name-input" maxlength="80" autocomplete="name" placeholder="Cómo te llamamos">
+          <button class="btn btn-primary btn-sm" id="profile-save-name-btn">Guardar</button>
+          <button class="btn btn-ghost btn-sm" id="profile-cancel-name-btn">Cancelar</button>
+        </div>
+
+        <div class="profile-meta-grid">
+          <div class="profile-meta-cell"><div class="lbl">Identificador</div><div class="val mono" style="font-size:12px">${UI.escapeHtml(session.uid)}</div></div>
+          <div class="profile-meta-cell"><div class="lbl">Miembro desde</div><div class="val">${createdAt}</div></div>
+        </div>
+      </div>
+
+      <div class="profile-stats-grid">
+        <div class="kpi-card"><div class="kpi-value">${total}</div><div class="kpi-label">Denuncias propias</div></div>
+        <div class="kpi-card"><div class="kpi-value">${resolved}</div><div class="kpi-label">Resueltas</div></div>
+        <div class="kpi-card${topBand?' kpi-band':''}"${topBand?` data-band="${UI.escapeHtml(topBand)}"`:''}>
+          <div class="kpi-value-text">${topBand ? Risk.bandLabel(topBand) : '—'}</div>
+          <div class="kpi-label">Banda más frecuente</div>
+        </div>
+      </div>
+
+      ${total > 0 ? `
+        <div class="dash-card">
+          <h4>Actividad</h4>
+          <p class="soft" style="font-size: 14px">Primera denuncia: <strong>${firstDate}</strong></p>
+          <p class="soft" style="font-size: 14px">Última denuncia: <strong>${lastDate}</strong></p>
+        </div>
+      ` : ''}
+
+      <div class="dash-card">
+        <h4>Acciones</h4>
+        <div class="profile-actions">
+          <a class="btn btn-soft" href="#/mis-denuncias">📋 Ver mis denuncias</a>
+          <a class="btn btn-soft" href="#/denunciar">📣 Nueva denuncia</a>
+          ${Backend.isSupabase() ? `<button class="btn btn-soft" id="profile-pwd-btn">🔑 Cambiar contraseña</button>` : ''}
+          <a class="btn btn-soft" href="#/privacidad">⚖ Derechos ARCO (Habeas Data)</a>
+          <button class="btn btn-ghost" id="profile-logout-btn" style="color: var(--alarm); border-color: var(--alarm-soft)">Cerrar sesión</button>
+        </div>
+        <div id="profile-action-msg" class="soft" style="font-size: 13px; margin-top: var(--s-3)"></div>
+      </div>
+    `;
+
+    /* --- Edit nombre --- */
+    const editBtn = document.getElementById('profile-edit-name-btn');
+    const editor = document.getElementById('profile-name-editor');
+    const nameInput = document.getElementById('profile-name-input');
+    const saveBtn = document.getElementById('profile-save-name-btn');
+    const cancelBtn = document.getElementById('profile-cancel-name-btn');
+    const display = document.getElementById('profile-name-display');
+    const msg = document.getElementById('profile-action-msg');
+
+    if (editBtn) editBtn.onclick = function() {
+      nameInput.value = session.name;
+      editor.style.display = 'flex';
+      editBtn.style.display = 'none';
+      nameInput.focus();
+    };
+    if (cancelBtn) cancelBtn.onclick = function() {
+      editor.style.display = 'none';
+      if (editBtn) editBtn.style.display = '';
+    };
+    if (saveBtn) saveBtn.onclick = async function() {
+      const newName = (nameInput.value || '').trim();
+      if (newName.length < 2) { msg.textContent = '✗ El nombre debe tener al menos 2 caracteres'; msg.style.color = 'var(--alarm)'; return; }
+      if (newName === session.name) { editor.style.display = 'none'; if (editBtn) editBtn.style.display = ''; return; }
+      saveBtn.disabled = true;
+      const orig = saveBtn.textContent;
+      saveBtn.textContent = '⏳';
+      try {
+        await Profile._updateName(session, newName);
+        display.textContent = newName;
+        session.name = newName;
+        Store.set({ session: session });
+        editor.style.display = 'none';
+        if (editBtn) editBtn.style.display = '';
+        msg.textContent = '✓ Nombre actualizado';
+        msg.style.color = 'var(--brand-deep)';
+        UI.updateNav();
+        Audit.log('profile_update_name', 'session', session.uid);
+      } catch (e) {
+        msg.textContent = '✗ ' + (e.message || e);
+        msg.style.color = 'var(--alarm)';
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = orig;
+      }
+    };
+
+    /* --- Cambio de contraseña (solo Supabase: envía correo de reset) --- */
+    const pwdBtn = document.getElementById('profile-pwd-btn');
+    if (pwdBtn) pwdBtn.onclick = async function() {
+      const confirmed = await Modal.confirm({
+        title: 'Cambiar contraseña',
+        body: 'Te enviaremos un correo a ' + session.email + ' con un enlace para definir una contraseña nueva. El enlace caduca en 1 hora.',
+        confirmText: 'Enviar correo',
+        cancelText: 'Cancelar'
+      });
+      if (!confirmed) return;
+      pwdBtn.disabled = true;
+      const orig = pwdBtn.textContent;
+      pwdBtn.textContent = '⏳ Enviando…';
+      try {
+        await Auth.requestPasswordReset(session.email);
+        msg.textContent = '✓ Correo enviado a ' + session.email + ' · revisa tu bandeja';
+        msg.style.color = 'var(--brand-deep)';
+        Audit.log('profile_password_reset_request', 'session', session.uid);
+      } catch (e) {
+        msg.textContent = '✗ ' + (e.message || e);
+        msg.style.color = 'var(--alarm)';
+      } finally {
+        pwdBtn.disabled = false;
+        pwdBtn.textContent = orig;
+      }
+    };
+
+    /* --- Logout --- */
+    const logoutBtn = document.getElementById('profile-logout-btn');
+    if (logoutBtn) logoutBtn.onclick = async function() {
+      await Auth.logout();
+      Toast.show('Sesión cerrada');
+      Router.navigate('/');
+    };
+
+    Audit.log('profile_view', 'session', session.uid);
+  },
+
+  /* Actualiza el nombre en el backend activo. En modo local: edita
+     eco.users por uid. En modo Supabase: UPDATE users_profile SET name. */
+  async _updateName(session, newName) {
+    if (Backend.isSupabase()) {
+      const client = await Backend.client();
+      if (!client) throw new Error('Backend Supabase no disponible');
+      const { error } = await client.from('users_profile').update({ name: newName }).eq('uid', session.uid);
+      if (error) throw new Error(error.message || 'No se pudo actualizar el nombre');
+      /* Invalida cache de perfil de SupabaseAuth para que el próximo
+         current() lea el nombre actualizado del server. */
+      if (typeof SupabaseAuth !== 'undefined' && SupabaseAuth._profileCache) {
+        delete SupabaseAuth._profileCache[session.uid];
+      }
+      return;
+    }
+    const users = Persist.get('users', []) || [];
+    const idx = users.findIndex(function(u) { return u.uid === session.uid; });
+    if (idx === -1) throw new Error('Usuario no encontrado en cache local');
+    users[idx].name = newName;
+    Persist.set('users', users);
   }
 };
 
@@ -10647,7 +11122,7 @@ function bindHandlers() {
         var a = actionEl.dataset.action;
         if (a === 'logout')       { Auth.logout().then(function(){ Toast.show('Sesión cerrada'); Router.navigate('/'); }); }
         if (a === 'goto-mine')    { Router.navigate('/mis-denuncias'); }
-        if (a === 'goto-profile') { Router.navigate('/'); Toast.show('Perfil llega en una iteración futura · por ahora ejerce tus derechos ARCO desde el footer'); }
+        if (a === 'goto-profile') { Router.navigate('/mi-perfil'); }
         closeUserMenu();
       }
       if (e.target.closest && e.target.closest('.admin-link')) {
@@ -10707,11 +11182,32 @@ function injectManifest() {
   } catch (e) { console.warn('[injectManifest] falló:', e); }
 }
 
+/* Open Graph URLs dinámicos · resuelve placeholder [USUARIO].github.io
+   con la URL real del navegador. Sin esto, los crawlers de WhatsApp/
+   Twitter/Facebook intentan resolver el placeholder y fallan. */
+function patchOpenGraphUrls() {
+  if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+  try {
+    const baseUrl = location.origin + location.pathname;
+    const updates = [
+      { sel: 'meta[property="og:url"]',   attr: 'content', value: baseUrl },
+      { sel: 'meta[property="og:image"]', attr: 'content', value: baseUrl + 'og-cover.png' }
+    ];
+    updates.forEach(function(u) {
+      const el = document.querySelector(u.sel);
+      if (el && /\[USUARIO\]/.test(el.getAttribute(u.attr) || '')) {
+        el.setAttribute(u.attr, u.value);
+      }
+    });
+  } catch (e) { console.warn('[patchOpenGraphUrls] falló:', e); }
+}
+
 function init() {
   function diag(m) { if (window.__diag) window.__diag(m); }
   try {
     diag('▸ init() inicio');
     injectManifest();              diag('✓ injectManifest');
+    patchOpenGraphUrls();          diag('✓ openGraph URLs');
     /* Pre-production audit · Backend.init ANTES de Persist.bootstrap
        para que el bootstrap sepa si está en supabase y no cree los
        usuarios demo (ni los purgue si quedaron de un seed antiguo). */
@@ -10722,8 +11218,8 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.20.1', step: 'pre-production-audit' });
-    console.log('%cEco-Complaint · v0.20.1 · pre-production audit · backend ' + (Backend.isSupabase() ? 'supabase' : 'localStorage'), 'color:#2EAA70;font-weight:600;font-size:13px');
+    Audit.log('app_init', 'system', null, { version: '0.21.0', step: 'user-area-bugfixes' });
+    console.log('%cEco-Complaint · v0.21.0 · user-area bugfixes · backend ' + (Backend.isSupabase() ? 'supabase' : 'localStorage'), 'color:#2EAA70;font-weight:600;font-size:13px');
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -10745,7 +11241,18 @@ function init() {
       diag('✓ Auth.restore · ' + (Auth.current() ? Auth.current().email : 'sin sesión'));
       UI.updateNav();
       UI.updateLandingCTA();
+      Router.authReady();
+    }).catch(function(e) {
+      diag('✗ Auth.restore: ' + (e.message || e));
+      Router.authReady();
     });
+
+    /* Watchdog · si Auth.restore se cuelga más de 4s (red lenta o SDK
+       que no resuelve), liberamos el router para que rutas protegidas
+       redirijan a login en vez de quedarse en skeleton infinito. */
+    setTimeout(function() {
+      if (!Router._authReady) { diag('⚠ Auth.restore timeout · liberando router'); Router.authReady(); }
+    }, 4000);
 
     /* Pipeline backend Supabase · STEP-106:
          wakeup → ConfigRepo.refresh → ReportsRepo.refresh → subscribe Realtime.
@@ -10830,6 +11337,88 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.21.0 · user-area bugfixes · 2026-05-26
+   Iteración correctiva post-análisis senior · 5 bugs reales arreglados
+   en el área del ciudadano. Cero rupturas backwards-compat.
+
+   B1 · /mis-denuncias renderiza la lista real (era empty-state estático)
+   + Nuevo módulo MyReports con render() async:
+     - Refresca cache vía ReportsRepo.refresh() si backend es Supabase.
+     - Filtra reports por user_id === session.uid AND !is_anonymous.
+     - Orden descendente por created_at.
+     - KPI cards (total, recibidas, en proceso, resueltas).
+     - Filtros por estado (select) y por banda (chips).
+     - Tabla responsive con radicado, fecha, banda, estado, delito
+       principal, acción "Ver" (consulta pública) y "PDF" (PdfGen).
+     - Empty state diferenciado: nunca denunció vs. filtro vacío.
+   + Vista view-citizen-mine reemplazada por contenedor dinámico
+     #mine-container; el placeholder estático queda en el módulo.
+   + Auditoría: mine_view con count y filtered.
+
+   B2 · /mi-perfil existe (era placeholder "llega en iteración futura")
+   + Nueva ruta /mi-perfil + vista view-profile + módulo Profile.
+   + Avatar con iniciales (consistente con user-chip).
+   + Datos: nombre (editable inline), email (readonly), rol legible,
+     UID en mono, fecha de registro, backend activo.
+   + Estadísticas: total denuncias propias, resueltas, banda más
+     frecuente con kpi-band coloreado, primera/última actividad.
+   + Acción "Editar nombre" inline con validación (min 2 chars),
+     escribe a users_profile (Supabase) o eco.users (local) e
+     invalida SupabaseAuth._profileCache para que current() lea
+     el cambio sin re-login.
+   + Acción "Cambiar contraseña" en modo Supabase: dispara
+     Auth.requestPasswordReset(email) con doble-confirm.
+   + Botones a /mis-denuncias, /denunciar, /privacidad, logout.
+   + Handler goto-profile actualizado: ya navega a /mi-perfil.
+   + Auditoría: profile_view, profile_update_name,
+     profile_password_reset_request.
+
+   B3 · Race condition Auth.restore vs Router.resolve
+     (rutas protegidas tras reload en modo Supabase)
+   + Router._authReady flag · arranca false.
+   + Router._pendingRoute · guarda hash si resolve() ocurre antes
+     de que Auth.restore() haya devuelto la sesión persistida.
+   + Router.authReady() · expuesto para que init() lo llame al
+     finalizar Auth.restore (en el .then y en .catch).
+   + Watchdog 4s · si Auth.restore se cuelga, libera el router
+     para que rutas protegidas redirijan a /iniciar-sesion en vez
+     de quedarse colgadas en skeleton.
+   + Antes: reload en /mis-denuncias con sesión válida en Supabase
+     redirigía a login (la sesión aún no se había restaurado).
+
+   B4 · Open Graph URLs dinámicos (placeholder [USUARIO] resuelto)
+   + Nueva función patchOpenGraphUrls() llamada al inicio de init().
+   + Reemplaza meta[property="og:url"] y meta[property="og:image"]
+     con location.origin + pathname si detecta el token [USUARIO].
+   + Solo corre en http/https · file:// no aplica.
+   + Antes: compartir el link en WhatsApp/Twitter mostraba preview
+     roto porque los crawlers intentaban resolver el placeholder.
+
+   B5 · generateRadicado con sufijo aleatorio anti-colisión
+   + Nuevo formato: ECO-AAAAMMDD-ART-NNNN-XX (sufijo 2 chars hex).
+   + Mantiene counter monotónico; el sufijo solo evita colisiones
+     si dos envíos paralelos leen el mismo counter antes del write.
+   + Espacio del sufijo: 256 valores · suficiente para rate-limit
+     de 10 envíos/h por dispositivo.
+   + Usa crypto.getRandomValues si está · fallback Math.random.
+   + PublicLookup.normalize ya era agnóstico al formato (acepta
+     longitud variable >= 10), placeholder del input actualizado.
+
+   Otros ajustes:
+   + CSS: nuevas reglas .profile-card, .profile-stats-grid,
+     .profile-actions, .mine-kpi-grid, .mine-filters, .mine-table
+     responsive (cards en mobile).
+   + Sin nuevas dependencias externas · single-file mantenido.
+
+   Riesgos identificados:
+   + RSK-73 · /mi-perfil edita users_profile sin policy específica
+     de UPDATE en Supabase (asume policy update_own existente).
+     Si la policy no permite UPDATE propio, el botón muestra error
+     legible y el UID que el RLS deniega.
+   + RSK-74 · Cache local de users (eco.users) puede estar
+     desincronizado del server tras edición · próxima sesión lo
+     reconcilia desde users_profile.
+
    v0.20.1 · pre-production audit · 2026-05-16
    Limpieza visible para producción + STEPs diferidos en docs/SQL.
 
