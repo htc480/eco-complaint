@@ -2526,13 +2526,24 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
        Es ruido visual: el mapa ya está limpio, el callback huérfano
        solo reporta lo que ya sabíamos (nodo muerto). NO escalar al
        emergency-err panel · ya tenemos cleanup defensivo en
-       AdminViews.render y Router.resolve. */
+       AdminViews.render y Router.resolve.
+
+       Para scripts de CDN sin crossorigin=anonymous, el browser
+       REDACTA el message a 'Script error.' por política CORS · sin
+       el texto real no podemos identificar específicamente el ghost
+       de Leaflet. Tratamiento: 'Script error.' literal y sin filename
+       se considera ruido opaco y se suprime (workaround pragmático ·
+       el usuario no obtiene info útil de un mensaje redactado y los
+       errores reales de nuestro código inline sí incluyen mensaje
+       completo porque no son cross-origin). */
     var isLeafletGhost = /_leaflet_pos|_leaflet_id/.test(msg) ||
       (e.filename && /leaflet|markercluster/i.test(e.filename));
-    if (isLeafletGhost) {
-      window.__diag('· leaflet ghost (suprimido): ' + msg.substring(0, 60));
+    var isOpaqueScriptError = msg === 'Script error.' && !e.filename && !e.lineno;
+    if (isLeafletGhost || isOpaqueScriptError) {
+      window.__diag('· error suprimido: ' + msg.substring(0, 60) +
+                    (isOpaqueScriptError ? ' (opaque CORS)' : ' (leaflet)'));
       e.preventDefault && e.preventDefault();
-      return true;  /* no propagar al handler default */
+      return true;
     }
     if (e.filename) msg += '\nFile: ' + e.filename;
     if (e.lineno)   msg += '\nLine ' + e.lineno + ':' + (e.colno || 0);
@@ -12420,7 +12431,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.27.1', step: 'leaflet-ghost-suppression' });
+    Audit.log('app_init', 'system', null, { version: '0.27.2', step: 'cors-crossorigin-opaque-suppress' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12629,6 +12640,42 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.27.2 · CORS crossorigin + supresión opaque Script error · 2026-05-26
+   Mi v0.27.1 supuestamente suprimía el ghost _leaflet_pos pero el
+   usuario seguía viendo 'Script error.' en el emergency-err panel.
+
+   Causa raíz · CORS policy de browsers:
+   Cuando un error ocurre en un script servido desde un origen
+   distinto (unpkg.com, cdnjs.cloudflare.com, jsdelivr.net) y el
+   tag <script> NO tiene crossorigin='anonymous', el browser REDACTA
+   el evento por seguridad:
+     e.message  = 'Script error.'
+     e.filename = ''
+     e.lineno   = 0
+     e.error    = null
+   Por eso mi regex /_leaflet_pos|_leaflet_id/ NUNCA matcheaba ·
+   nunca veía el texto real, solo el placeholder.
+
+   Fix:
+
+   1 · Agregado crossorigin='anonymous' a los 4 <script src> de CDN
+       (leaflet, markercluster, jsPDF, emailjs). Esos CDN sirven
+       Access-Control-Allow-Origin: * así que el browser ahora
+       deja pasar el mensaje real, permitiendo supresión específica.
+
+   2 · Handler global también detecta el caso 'Script error.' opaco
+       (mensaje literal + sin filename + sin lineno). Lo considera
+       ruido CORS no diagnosticable y suprime. Workaround pragmático
+       · el usuario no obtiene info útil de un mensaje redactado y
+       los errores REALES de nuestro código inline llegan completos
+       porque no son cross-origin.
+
+   Resultado · el usuario ya no ve 'Script error.' en el panel
+   rojo de 'Error al iniciar'. Errores reales de nuestro código
+   siguen visibles (no son cross-origin).
+
+   Versión 0.27.1 → 0.27.2 (patch).
+
    v0.27.1 · supresión ghost de Leaflet + race renderHeatmap · 2026-05-26
    El crash _leaflet_pos seguía apareciendo en producción incluso tras
    v0.26.3-5 que limpiaban referencias. Causa raíz última:
@@ -14176,17 +14223,23 @@ window.addEventListener('DOMContentLoaded', init);
 </script>
 <script
   src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  crossorigin="anonymous"
   onload="__reportLib('leaflet', true)"
   onerror="__reportLib('leaflet', false)"></script>
 <!-- Leaflet.markercluster · plugin estándar para agrupar marcadores
      cercanos cuando se hace zoom out. Si el CDN falla, el heatmap
-     sigue funcionando con circleMarker individuales (degradación). -->
+     sigue funcionando con circleMarker individuales (degradación).
+     crossorigin=anonymous · sin esto, los errores del lib llegan
+     redactados a 'Script error.' por política CORS del browser
+     (incluyendo el bug _leaflet_pos), impidiendo supresión específica. -->
 <script
   src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"
+  crossorigin="anonymous"
   onload="__reportLib('markercluster', true)"
   onerror="__reportLib('markercluster', false)"></script>
 <script
   src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"
+  crossorigin="anonymous"
   onload="__reportLib('jsPDF', true)"
   onerror="__reportLib('jsPDF', false)"></script>
 <!-- EmailJS SDK · STEP-301 · Fase 3.
@@ -14195,6 +14248,7 @@ window.addEventListener('DOMContentLoaded', init);
      encolan pero no se envían realmente). -->
 <script
   src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"
+  crossorigin="anonymous"
   onload="__reportLib('emailjs', true)"
   onerror="__reportLib('emailjs', false)"></script>
 
