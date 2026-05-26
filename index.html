@@ -5088,6 +5088,22 @@ const Router = {
     const target = document.getElementById(route.view);
     if (target) target.classList.add('active');
 
+    /* Limpiar mapas estáticos cuyo container quedó oculto al salir de
+       la vista anterior (review-mini-map, sent-mini-map, etc).
+       Previene leaks de observers Leaflet que apuntan a nodos no
+       visibles · sin esto, eventualmente truena con _leaflet_pos
+       undefined cuando algún throttle/animation Frame de Leaflet
+       intenta calcular layout. */
+    if (typeof MapWidget !== 'undefined' && MapWidget.cleanupOrphans) {
+      try { MapWidget.cleanupOrphans(); } catch (e) {}
+    }
+    /* Si salimos del admin, destruir también el heatmap (cluster Leaflet
+       con observers internos que sin esto seguían escuchando resize). */
+    if (typeof Admin !== 'undefined' && Admin._heatmap && !hash.startsWith('/admin')) {
+      try { Admin._heatmap.remove(); } catch (e) {}
+      Admin._heatmap = null;
+    }
+
     /* Hooks por vista */
     if (route.view === 'view-admin') {
       const sub = route.adminSub || 'dashboard';
@@ -6224,6 +6240,12 @@ const GeoLookup = {
 const MapWidget = {
   instance: null,
   marker: null,
+  /* Cache de mapas estáticos creados via initStatic, indexado por
+     containerId. Permite destruirlos explícitamente cuando el
+     contenedor desaparece del DOM (cambio de ruta, drawer cerrado).
+     Sin esto, Leaflet mantiene observers internos apuntando a nodos
+     muertos y eventualmente truena con _leaflet_pos undefined. */
+  _staticMaps: {},
 
   /* Inicializa mapa en contenedor; coordenadas por defecto: Bogotá */
   init(containerId, lat = 4.6097, lng = -74.0817, zoom = 12) {
@@ -6231,13 +6253,21 @@ const MapWidget = {
     this.destroy();
     /* Esperar al siguiente frame para que el contenedor tenga dimensiones */
     setTimeout(() => {
-      this.instance = L.map(containerId, { scrollWheelZoom: false }).setView([lat, lng], zoom);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '© OpenStreetMap contributors',
-        maxZoom: 19
-      }).addTo(this.instance);
-      this.marker = L.marker([lat, lng], { draggable: true }).addTo(this.instance);
-      this.instance.invalidateSize();
+      const el = document.getElementById(containerId);
+      if (!el) return;
+      /* Si Leaflet ya marcó el container (de un init previo cuyo cleanup
+         falló), purgar el rastro para que L.map no truene con 'Map
+         container is already initialized'. */
+      if (el._leaflet_id) { try { el._leaflet_id = null; el.innerHTML = ''; } catch (e) {} }
+      try {
+        this.instance = L.map(containerId, { scrollWheelZoom: false }).setView([lat, lng], zoom);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '© OpenStreetMap contributors',
+          maxZoom: 19
+        }).addTo(this.instance);
+        this.marker = L.marker([lat, lng], { draggable: true }).addTo(this.instance);
+        this.instance.invalidateSize();
+      } catch (e) { console.warn('[MapWidget.init]', e.message || e); }
     }, 50);
     return this;
   },
@@ -6266,22 +6296,63 @@ const MapWidget = {
     });
   },
 
-  /* Mini-mapa de solo lectura para vistas de revisión / enviado */
+  /* Mini-mapa de solo lectura para vistas de revisión / enviado / drawer.
+     Cachea la instancia por containerId para poder destruirla cuando
+     el DOM cambia. Antes de inicializar destruye cualquier mapa previo
+     del mismo container · evita el caso 'Map container is already
+     initialized' y los leaks de observers que disparan _leaflet_pos
+     undefined. */
   initStatic(containerId, lat, lng) {
     if (typeof L === 'undefined') return null;
-    setTimeout(() => {
-      const m = L.map(containerId, {
-        zoomControl: false, dragging: false, scrollWheelZoom: false,
-        doubleClickZoom: false, touchZoom: false, keyboard: false
-      }).setView([lat, lng], 14);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(m);
-      L.marker([lat, lng]).addTo(m);
-      m.invalidateSize();
+    /* Destruir cualquier mapa previo en este container sincronicamente
+       · antes del setTimeout · para que esté limpio cuando se inicia el
+       nuevo. */
+    if (this._staticMaps[containerId]) {
+      try { this._staticMaps[containerId].remove(); } catch (e) {}
+      delete this._staticMaps[containerId];
+    }
+    const self = this;
+    setTimeout(function() {
+      const el = document.getElementById(containerId);
+      if (!el) return;
+      /* Container con rastro Leaflet de un init previo · purgar */
+      if (el._leaflet_id) { try { el._leaflet_id = null; el.innerHTML = ''; } catch (e) {} }
+      try {
+        const m = L.map(containerId, {
+          zoomControl: false, dragging: false, scrollWheelZoom: false,
+          doubleClickZoom: false, touchZoom: false, keyboard: false
+        }).setView([lat, lng], 14);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(m);
+        L.marker([lat, lng]).addTo(m);
+        try { m.invalidateSize(); } catch (e) {}
+        self._staticMaps[containerId] = m;
+      } catch (e) { console.warn('[MapWidget.initStatic]', containerId, e.message || e); }
     }, 50);
   },
 
+  /* Destruye un mapa estático específico. Idempotente. Llamar antes
+     de borrar el container DOM (ej. closeDrawer, cambio de ruta). */
+  destroyStatic(containerId) {
+    const m = this._staticMaps[containerId];
+    if (!m) return;
+    try { m.remove(); } catch (e) {}
+    delete this._staticMaps[containerId];
+  },
+
+  /* Destruye TODOS los mapas estáticos cuyo container DOM ya no esté
+     visible o no exista. Útil tras navegación o al cerrar drawer. */
+  cleanupOrphans() {
+    const ids = Object.keys(this._staticMaps);
+    for (let i = 0; i < ids.length; i++) {
+      const el = document.getElementById(ids[i]);
+      if (!el || !document.body.contains(el) || el.offsetParent === null) {
+        this.destroyStatic(ids[i]);
+      }
+    }
+  },
+
   destroy() {
-    if (this.instance) { this.instance.remove(); this.instance = null; this.marker = null; }
+    if (this.instance) { try { this.instance.remove(); } catch (e) {} this.instance = null; this.marker = null; }
   }
 };
 
@@ -11457,6 +11528,9 @@ const Admin = {
   closeDrawer() {
     const d = document.getElementById('admin-drawer');
     if (!d) return;
+    /* Destruir mini-mapa del drawer ANTES de remover el DOM · evita
+       que Leaflet quede con observers apuntando a nodos huérfanos. */
+    MapWidget.destroyStatic('drawer-mini-map');
     d.classList.remove('open');
     setTimeout(() => d.remove(), 240);
     if (Admin._drawerEsc) { Admin._drawerEsc(); Admin._drawerEsc = null; }
@@ -12118,7 +12192,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.3', step: 'leaflet-cleanup-fix' });
+    Audit.log('app_init', 'system', null, { version: '0.26.4', step: 'leaflet-static-map-cache' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12327,6 +12401,42 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.4 · fix Leaflet crash (2do nivel · cache mapas estáticos)
+   2026-05-26
+   v0.26.3 solo limpiaba Admin._heatmap antes del innerHTML. El error
+   seguía apareciendo porque hay OTROS mapas Leaflet sin cache:
+   - MapWidget.initStatic en review-mini-map (vista revisión)
+   - MapWidget.initStatic en sent-mini-map (vista enviada)
+   - MapWidget.initStatic en drawer-mini-map (admin drawer detalle)
+   Estos se creaban con L.map(containerId,...) y NO se guardaba la
+   referencia. Cuando el container DOM se removía o el drawer se
+   cerraba, Leaflet seguía con observers internos apuntando a nodos
+   muertos. Eventualmente trona con _leaflet_pos undefined.
+
+   Fix integral:
+   + MapWidget._staticMaps · diccionario por containerId.
+   + initStatic ahora destruye sincronicamente el mapa previo del
+     mismo container ANTES de crear el nuevo (evita 'Map container
+     is already initialized'). Guarda la nueva instancia en el cache.
+   + initStatic detecta el caso edge donde el container DOM tiene
+     rastro Leaflet pero el cache no (init previo cuyo cleanup falló):
+     limpia el _leaflet_id y el innerHTML antes de re-inicializar.
+   + Try/catch defensivo alrededor del L.map(...) por si todavía
+     queda algún estado raro.
+   + Nuevo MapWidget.destroyStatic(containerId) idempotente.
+   + Nuevo MapWidget.cleanupOrphans() · destruye mapas estáticos
+     cuyo container ya no esté en el DOM o no esté visible
+     (offsetParent === null por display:none).
+   + closeDrawer ahora llama destroyStatic('drawer-mini-map') ANTES
+     de remover el DOM del drawer.
+   + Router.resolve llama cleanupOrphans tras cambiar la vista
+     activa · limpia mapas de la vista que se acaba de ocultar.
+   + Router.resolve destruye Admin._heatmap si la nueva ruta NO
+     empieza con /admin · el cluster Leaflet tiene su propio set
+     de observers que también filtran si se queda vivo.
+
+   Versión 0.26.3 → 0.26.4 (patch).
+
    v0.26.3 · fix Leaflet crash al re-renderizar dashboard · 2026-05-26
    Bug reportado · al iniciar la app salía:
      ⚠ Eco-Complaint · Error al iniciar · Script error.
