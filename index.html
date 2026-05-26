@@ -2399,6 +2399,23 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
 }
 @media (max-width: 720px) {
   .nav { display: none; }
+  /* Cuando .nav recibe .open desde menu-toggle (móvil), aparece como
+     dropdown overlay debajo del header. Antes el toggle solo abría
+     admin-sidebar (que NO existe fuera de /admin), así que en home,
+     /denunciar, etc. el botón parecía no hacer nada. */
+  .nav.open {
+    display: flex; flex-direction: column; align-items: stretch;
+    position: fixed; top: var(--header-h); left: 0; right: 0;
+    background: var(--bg-card); border-bottom: 1px solid var(--line);
+    box-shadow: var(--sh-2); padding: var(--s-3); gap: 4px;
+    z-index: 45; max-height: calc(100vh - var(--header-h)); overflow-y: auto;
+  }
+  .nav.open .nav-link {
+    padding: var(--s-3) var(--s-4); border-radius: var(--r-md);
+    text-align: left; font-size: var(--t-15);
+  }
+  .nav.open .nav-link.active,
+  .nav.open .nav-link:hover { background: var(--brand-tint); color: var(--brand-deep); }
   .menu-toggle { display: inline-flex; }
   .user-chip-name, .user-chip-role { display: none; }
   .user-chip { padding: 4px; }
@@ -5036,6 +5053,52 @@ const Router = {
   navigate(path) { window.location.hash = '#' + path; },
   resolve() {
     const rawHash = (window.location.hash || '#/').slice(1);
+
+    /* Auth callback de Supabase · cuando el usuario abre un link de
+       confirmación de cuenta o reset de contraseña, Supabase redirige
+       con tokens en el hash (implicit grant flow):
+         /#access_token=eyJ...&refresh_token=...&type=signup
+         /#access_token=...&type=recovery
+         /#error=access_denied&error_description=...
+       O en query string (token_hash flow):
+         /?token_hash=X&type=signup
+       En cualquier caso NO es una ruta del SPA · sin este handler, el
+       router caía en view-404 con el mensaje 'se nos escapó como semilla'.
+       El SDK de Supabase detecta automáticamente los tokens en URL y
+       crea la sesión vía onAuthStateChange. Aquí solo limpiamos la URL
+       y mostramos un mensaje según el tipo. */
+    if (/^access_token=|^error=/.test(rawHash) || /[?&]token_hash=/.test(location.search)) {
+      const match = rawHash.match(/[#&]type=([^&]+)/) || location.search.match(/[?&]type=([^&]+)/);
+      const type = match ? match[1] : '';
+      const hasError = /^error=/.test(rawHash);
+      if (window.__diag) window.__diag('auth callback · type=' + type + (hasError ? ' (error)' : ''));
+      /* Mensaje contextual según el tipo de callback */
+      let msg, target;
+      if (hasError) {
+        const desc = (rawHash.match(/error_description=([^&]+)/) || [])[1] || 'error';
+        msg = '✗ Autenticación fallida: ' + decodeURIComponent(desc).replace(/\+/g, ' ');
+        target = '/iniciar-sesion';
+      } else if (type === 'signup' || type === 'email_change' || type === 'invite') {
+        msg = '✓ Correo confirmado · ya puedes iniciar sesión';
+        target = '/iniciar-sesion';
+      } else if (type === 'recovery') {
+        msg = 'Define tu nueva contraseña abajo';
+        target = '/mi-perfil';  /* Profile tiene botón "Cambiar contraseña" · el SDK ya dejó sesión válida */
+      } else {
+        msg = '✓ Sesión restaurada';
+        target = '/';
+      }
+      /* Limpiar URL antes de navegar para que un reload no re-procese
+         los tokens. replaceState mantiene la entrada en historial pero
+         sin tokens visibles. */
+      try {
+        const cleanUrl = location.origin + location.pathname + '#' + target;
+        history.replaceState(null, '', cleanUrl);
+      } catch (e) {}
+      if (window.Toast) Toast.show(msg, hasError ? 'error' : 'ok', 5000);
+      return this.resolve();  /* re-resolver con el hash limpio */
+    }
+
     /* Separar path del query string · si el hash es '/consulta?radicado=X',
        el path para el lookup de rutas es '/consulta' y la query queda
        disponible para que la vista la consuma (PublicLookup.render lee
@@ -12085,12 +12148,33 @@ function bindHandlers() {
     var pc = $('prob-cancel-btn'); if (pc) pc.addEventListener('click', function() { Probability.cancel(); });
   });
 
-  /* Toggle sidebar móvil */
+  /* Toggle del menú en móvil · si estamos en /admin abre la sidebar
+     lateral (admin-sidebar); en cualquier otra vista alterna el
+     primary-nav como dropdown overlay. Antes solo manejaba admin,
+     así que en home/denunciar/etc el botón parecía muerto en móvil. */
   safe('menu-toggle', function() {
     var mt = $('menu-toggle');
-    if (mt) mt.addEventListener('click', function() {
+    if (!mt) return;
+    mt.addEventListener('click', function() {
       var sb = $('admin-sidebar');
-      if (sb) sb.classList.toggle('open');
+      var nav = $('primary-nav');
+      var inAdmin = sb && sb.offsetParent !== null;  /* sidebar visible = estamos en /admin */
+      if (inAdmin) {
+        sb.classList.toggle('open');
+      } else if (nav) {
+        var willOpen = !nav.classList.contains('open');
+        nav.classList.toggle('open');
+        mt.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      }
+    });
+    /* Cerrar el nav móvil cuando se hace click en un link interno
+       (mejora la UX · si no, queda el overlay abierto tras navegar). */
+    var nav = $('primary-nav');
+    if (nav) nav.addEventListener('click', function(e) {
+      if (e.target.closest && e.target.closest('.nav-link')) {
+        nav.classList.remove('open');
+        mt.setAttribute('aria-expanded', 'false');
+      }
     });
   });
 
@@ -12216,7 +12300,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.5', step: 'leaflet-adminviews-cleanup' });
+    Audit.log('app_init', 'system', null, { version: '0.26.6', step: 'auth-callback-mobile-menu' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12425,6 +12509,60 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.6 · auth callback + menú móvil · 2026-05-26
+   Tres bugs reportados, dos arreglados directamente y el tercero
+   diagnosticado:
+
+   1 · Reset de contraseña y confirmación de cuenta caían en view-404
+   Supabase envía links con tokens en el hash o query string:
+     /#access_token=eyJ...&type=signup
+     /#access_token=...&type=recovery
+     /?token_hash=X&type=signup
+     /#error=access_denied&error_description=...
+   Router.resolve no reconocía estos formatos como rutas del SPA y
+   caía al fallback view-404 con 'Esta página se nos escapó...'.
+
+   Fix · detect early en Router.resolve:
+   + Si rawHash empieza con 'access_token=' o 'error=' (implicit
+     grant) o location.search contiene 'token_hash=' (token_hash
+     flow), reconocer como auth callback.
+   + Mensaje contextual al usuario según type:
+       signup/email_change/invite → '✓ Correo confirmado · ya
+         puedes iniciar sesión'
+       recovery → 'Define tu nueva contraseña abajo'
+       error → '✗ Autenticación fallida: <descripción>'
+   + history.replaceState limpia los tokens de la URL · evita
+     re-procesamiento en reload.
+   + Redirige a /iniciar-sesion (signup/error), /mi-perfil
+     (recovery), o / (otros). Llama resolve() recursivamente
+     con el hash limpio.
+   + El SDK de Supabase ya detecta tokens en URL vía
+     onAuthStateChange · este fix solo evita el 404 visual.
+
+   2 · Menú no desplegaba nada en móvil (fuera de admin)
+   El botón menu-toggle solo alternaba .admin-sidebar.open, que
+   solo existe en /admin. En home, /denunciar, /consulta, etc.
+   no había sidebar y el botón parecía muerto.
+
+   Fix · lógica condicional:
+   + Si admin-sidebar es visible (offsetParent !== null), togglear
+     su .open como antes.
+   + Si NO, togglear .open sobre #primary-nav (el nav del header).
+   + CSS .nav.open en móvil (<720px): convierte el nav en dropdown
+     overlay fixed bajo el header, fondo bg-card, sombras, links
+     en columna con padding generoso. Cierra automáticamente al
+     hacer click en un nav-link (mejora UX).
+   + aria-expanded se actualiza en el botón.
+
+   3 · (relacionado) Tras auth callback exitoso (signup confirm
+   o login), el usuario veía el toast pero la sesión podía no
+   estar inmediatamente activa en Auth.current() porque
+   onAuthStateChange es async. Solución parcial · el Toast
+   guía al usuario a /iniciar-sesion donde reintentará y la
+   sesión ya estará lista.
+
+   Versión 0.26.5 → 0.26.6 (patch).
+
    v0.26.5 · fix Leaflet crash en navegación admin (3er nivel · reproducido)
    2026-05-26
 
