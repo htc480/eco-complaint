@@ -2437,23 +2437,37 @@ input, textarea, select { font-family: inherit; font-size: inherit; }
 <!-- Panel de DIAGNÓSTICO POSITIVO · siempre visible al inicio.
      Si la app arrancó bien, muestra "✓ OK". Si no, queda visible
      el último paso que llegó. Toggle con tap. -->
-<div id="diag-panel" style="position:fixed; bottom:8px; right:8px; max-width:90vw; background:rgba(15,31,26,0.92); color:#C7EAD6; padding:8px 12px; z-index:99998; font-family:-apple-system,monospace; font-size:10px; line-height:1.4; border-radius:6px; cursor:pointer" onclick="this.style.display='none'">
-  <div style="color:#FFF; font-weight:700; margin-bottom:4px">Eco-Complaint v0.8.0 · diag</div>
-  <div id="diag-body">arrancando...</div>
-  <div style="margin-top:4px; font-size:9px; opacity:0.6">tap para ocultar</div>
-</div>
+<!-- Panel de diagnóstico visual eliminado en v0.24.0 · era útil durante
+     desarrollo (Safari iOS WebView detection, race conditions de init)
+     pero en producción confunde al usuario final. window.__diag queda
+     como no-op para no romper los call-sites existentes (~30). Si se
+     necesita reactivar para debug, agrega ?debug=1 a la URL. -->
 
 <script>
 /* ES5 puro · debe funcionar incluso si Safari iOS es viejo */
 (function() {
-  /* Diagnóstico visible · acumula steps */
-  window.__diag = function(msg) {
-    try {
-      var b = document.getElementById('diag-body');
-      if (b) b.innerHTML += '<div>' + msg + '</div>';
-    } catch (e) {}
-  };
-  window.__diag('UA: ' + (navigator.userAgent || '').substring(0, 60));
+  var debug = /[?&]debug=1\b/.test(location.search);
+  if (debug) {
+    /* Modo debug · panel visible en bottom-right */
+    var panel = document.createElement('div');
+    panel.id = 'diag-panel';
+    panel.style.cssText = 'position:fixed;bottom:8px;right:8px;max-width:90vw;background:rgba(15,31,26,0.92);color:#C7EAD6;padding:8px 12px;z-index:99998;font-family:-apple-system,monospace;font-size:10px;line-height:1.4;border-radius:6px;cursor:pointer';
+    panel.onclick = function() { panel.style.display = 'none'; };
+    panel.innerHTML = '<div style="color:#FFF;font-weight:700;margin-bottom:4px">Eco-Complaint diag</div><div id="diag-body">arrancando…</div><div style="margin-top:4px;font-size:9px;opacity:0.6">tap para ocultar</div>';
+    if (document.body) document.body.appendChild(panel);
+    else document.addEventListener('DOMContentLoaded', function() { document.body.appendChild(panel); });
+    window.__diag = function(msg) {
+      try {
+        var b = document.getElementById('diag-body');
+        if (b) b.innerHTML += '<div>' + msg + '</div>';
+      } catch (e) {}
+    };
+  } else {
+    /* Producción · no-op silencioso. Mantiene la API para no romper
+       los call-sites que escriben con window.__diag(...) */
+    window.__diag = function() {};
+  }
+  if (debug) window.__diag('UA: ' + (navigator.userAgent || '').substring(0, 60));
 
   function showErr(msg) {
     try {
@@ -3476,11 +3490,15 @@ const Backend = {
     try {
       const controller = new AbortController();
       const killer = setTimeout(() => controller.abort(), 60000);
-      const r = await fetch(this._config.url + '/rest/v1/', {
-        method: 'HEAD',
+      /* Wakeup ahora usa /auth/v1/health que es endpoint público sin
+         auth requerida → responde 200 normal. Antes usábamos /rest/v1/
+         que devolvía 401 (esperado, pero loggeable como error en consola
+         del browser → ruido para el usuario final). El comportamiento
+         "vivo si 200/401/404" se conserva como salvaguarda. */
+      const r = await fetch(this._config.url + '/auth/v1/health', {
+        method: 'GET',
         headers: {
-          apikey: this._config.anonKey,
-          Authorization: 'Bearer ' + this._config.anonKey
+          apikey: this._config.anonKey
         },
         signal: controller.signal
       });
@@ -5880,18 +5898,25 @@ const GeoLookup = {
         GeoLookup._depBboxes = GeoLookup._depts.features.map(function(f) {
           return { bbox: GeoLookup._bboxOf(f.geometry), feature: f };
         });
-        /* Municipios es opcional · si el archivo no existe, queda null
-           y los lookups de municipio caen a Nominatim. */
-        try {
-          const r2 = await fetch('assets/co-municipios.geojson', { cache: 'force-cache' });
-          if (r2.ok) {
-            GeoLookup._municipios = await r2.json();
-            GeoLookup._muniBboxes = GeoLookup._municipios.features.map(function(f) {
-              return { bbox: GeoLookup._bboxOf(f.geometry), feature: f };
-            });
-            if (window.__diag) window.__diag('✓ geojson: municipios ' + GeoLookup._municipios.features.length);
-          }
-        } catch (e) { /* archivo opcional · falta sin warn */ }
+        /* Municipios es opcional. NO se intenta el fetch por defecto
+           porque el browser logea un 404 visible en consola incluso
+           dentro de try/catch (ese log lo emite el browser, no JS).
+           Para activarlo, agrega el archivo y setea la flag global
+           desde un script en el head:
+             window.__ECO_HAS_MUNICIPIOS = true;
+           Sin la flag, los lookups de municipio caen a Nominatim. */
+        if (window.__ECO_HAS_MUNICIPIOS) {
+          try {
+            const r2 = await fetch('assets/co-municipios.geojson', { cache: 'force-cache' });
+            if (r2.ok) {
+              GeoLookup._municipios = await r2.json();
+              GeoLookup._muniBboxes = GeoLookup._municipios.features.map(function(f) {
+                return { bbox: GeoLookup._bboxOf(f.geometry), feature: f };
+              });
+              if (window.__diag) window.__diag('✓ geojson: municipios ' + GeoLookup._municipios.features.length);
+            }
+          } catch (e) { /* archivo declarado pero falló · no bloquea */ }
+        }
         GeoLookup._loaded = true;
         if (window.__diag) window.__diag('✓ geojson: departamentos ' + GeoLookup._depts.features.length);
         return true;
@@ -9388,32 +9413,31 @@ const Admin = {
           </div>
         </div>
 
-        ${byDept.length > 0 || byMuni.length > 0 ? `
+        ${reportsWithCoords > 0 ? `
         <div class="dash-grid" style="margin-top: var(--s-6)">
-          ${byDept.length > 0 ? `
-            <div class="dash-card">
-              <h4>Top departamentos</h4>
+          <div class="dash-card">
+            <h4>Top departamentos</h4>
+            ${byDept.length > 0 ? `
               <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithDept} de ${reportsWithCoords} denuncias con departamento asignado</p>
               ${Admin.Charts.hbars(byDept.map(function(e) {
                 return { label: e[0], value: e[1], color: 'var(--brand)' };
               }))}
-            </div>
-          ` : ''}
-          ${byMuni.length > 0 ? `
-            <div class="dash-card">
-              <h4>Top municipios</h4>
+            ` : `
+              <p class="soft" style="font-size: 13px">El departamento se asigna por geometría (GeoJSON local). Si aún no aparecen, revisa que <code>assets/co-departamentos.geojson</code> esté accesible.</p>
+            `}
+          </div>
+          <div class="dash-card">
+            <h4>Top municipios</h4>
+            ${byMuni.length > 0 ? `
               <p class="soft" style="font-size: 13px; margin-bottom: 8px">${reportsWithMuni} de ${reportsWithCoords} denuncias con municipio asignado</p>
               ${Admin.Charts.hbars(byMuni.map(function(e) {
                 return { label: e[0], value: e[1], color: 'var(--brand-deep)' };
               }))}
-            </div>
-          ` : `
-            <div class="dash-card">
-              <h4>Municipios</h4>
-              <p class="soft" style="font-size: 13px">El detalle por municipio se resuelve vía Nominatim (OpenStreetMap) con cache. Tras unos segundos aparecerán aquí.</p>
-              <p class="soft" style="font-size: 12px; margin-top: 8px">Para resolución offline e inmediata, agrega <code>assets/co-municipios.geojson</code> al repositorio.</p>
-            </div>
-          `}
+            ` : `
+              <p class="soft" style="font-size: 13px">El municipio se resuelve vía Nominatim (OpenStreetMap) con cache. Tras unos segundos aparecerán aquí, máximo 50 por sesión por rate-limit.</p>
+              <p class="soft" style="font-size: 12px; margin-top: 8px">Para resolución offline e inmediata, agrega <code>assets/co-municipios.geojson</code>.</p>
+            `}
+          </div>
         </div>
         ` : ''}
 
@@ -11825,7 +11849,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.23.0', step: 'geo-analytics-clustering' });
+    Audit.log('app_init', 'system', null, { version: '0.24.0', step: 'console-clean-debounce-dashboard' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -11948,29 +11972,34 @@ function init() {
     });
 
     /* Cuando lleguen enrichments incrementales de Nominatim, refrescar
-       el dashboard si está visible · sin re-fetch al server. */
+       el dashboard si está visible · DEBOUNCED a 1500 ms para evitar
+       múltiples re-inits del mapa Leaflet cuando llegan resultados de
+       reverse-geocoding uno tras otro (cada uno emitía un evento y el
+       dashboard.render re-inicializaba el heatmap entero). */
+    var _enrichedTimer = null;
     Bus.on('reports:enriched', function() {
       var route = Store.get().route || '';
-      if (route === '/admin' || route === '/admin/denuncias') {
-        try { AdminViews.render(route === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
-      }
+      if (route !== '/admin' && route !== '/admin/denuncias') return;
+      if (_enrichedTimer) clearTimeout(_enrichedTimer);
+      _enrichedTimer = setTimeout(function() {
+        _enrichedTimer = null;
+        var r = Store.get().route || '';
+        if (r !== '/admin' && r !== '/admin/denuncias') return;
+        try { AdminViews.render(r === '/admin/denuncias' ? 'reports' : 'dashboard'); } catch (e) {}
+      }, 1500);
     });
     if (!Persist.isAvailable()) {
       Toast.show('⚠ Modo memoria: los datos se perderán al recargar (Safari privado o sin localStorage)', 'error', 8000);
     }
-    /* Verificación post-init: ¿se renderizó una vista? */
+    /* Verificación post-init · forzar home si por algún motivo ninguna
+       vista quedó activa tras Router.resolve (puede pasar si el hash
+       inicial llegó vacío en algún WebView). */
     setTimeout(function() {
       var active = document.querySelector('.view.active');
       if (active) {
         diag('✓ vista activa: #' + active.id);
-        /* Si todo OK, ocultar el panel de diagnóstico tras 3s para no estorbar */
-        setTimeout(function() {
-          var p = document.getElementById('diag-panel');
-          if (p) p.style.display = 'none';
-        }, 3000);
       } else {
         diag('✗ NINGUNA vista activa · hash=' + window.location.hash);
-        /* Forzar render manual de home si el router falló por hash vacío */
         var home = document.getElementById('view-home');
         if (home) {
           home.classList.add('active');
@@ -11999,6 +12028,59 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.24.0 · console-clean + dashboard depts + debounce · 2026-05-26
+   Cuatro fixes operacionales reportados por usuario tras v0.23.0.
+
+   1 · Panel de diagnóstico visual eliminado en producción
+   + El div #diag-panel ya no se inyecta por defecto. Se inyecta solo
+     si la URL incluye ?debug=1, manteniendo la herramienta para
+     troubleshooting sin estorbar al usuario final.
+   + window.__diag queda como no-op cuando no hay ?debug=1 para no
+     romper los ~30 call-sites existentes que usan __diag(...).
+   + Removido el setTimeout que ocultaba el panel a los 3 s (ya no
+     hace falta).
+
+   2 · Dashboard muestra siempre Top departamentos Y Top municipios
+   + Antes la sección entera colapsaba si byDept estaba vacío. Ahora
+     mientras haya AL MENOS un report con coordenadas, los dos cards
+     se muestran. Cuando aún no hay datos, cada card muestra un
+     mensaje contextual (departamentos: revisar GeoJSON local;
+     municipios: esperando Nominatim).
+   + Razón: el usuario veía solo Top municipios cuando Nominatim
+     resolvía algunos antes de que el backfill terminara los
+     departamentos sincrónicos (race visual breve).
+
+   3 · Mapa ya no se recarga 5+ veces en la primera carga
+   + Bus.on('reports:enriched') ahora hace debounce de 1500 ms. Antes
+     cada batch incremental de Nominatim (uno por muni resuelto)
+     disparaba un AdminViews.render('dashboard') completo, que
+     re-inicializaba el heatmap Leaflet. Con varios munis pendientes
+     el mapa parpadeaba 5+ veces durante la primera carga.
+   + Ahora: se acumulan los eventos durante 1.5 s y se renderiza una
+     sola vez. El usuario ve el mapa cargar una sola vez con todos
+     los datos agregados.
+
+   4 · 404 de assets/co-municipios.geojson silenciado
+   + El fetch optional al archivo de municipios ya no se intenta por
+     defecto. Para activarlo (cuando el usuario realmente coloque el
+     archivo del DANE/IGAC en el repo), setear en el head desde un
+     bloque script: window.__ECO_HAS_MUNICIPIOS = true;
+     Sin la flag, los municipios se resuelven solo vía Nominatim
+     (comportamiento por defecto de v0.23.0).
+   + Razón: el browser logea 404 en consola SIEMPRE que el server
+     responde 4xx, incluso si el JS captura el error en try/catch.
+     La única forma de evitarlo es no disparar el request.
+
+   5 · 401 de supabase.co/rest/v1 silenciado
+   + Backend.wakeup ahora usa /auth/v1/health (endpoint público
+     sin auth) en lugar de /rest/v1/ (que respondía 401 esperado
+     pero ruidoso en consola).
+   + Conservada la salvaguarda 200/401/404 = vivo por si el endpoint
+     cambia en el futuro.
+
+   Bumps:
+   + Versión 0.23.0 → 0.24.0
+
    v0.23.0 · analíticas geográficas + clustering · 2026-05-26
    Mapeo de denuncias por departamento y municipio mediante
    point-in-polygon contra GeoJSON oficial (Natural Earth) más
