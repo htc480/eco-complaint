@@ -3683,10 +3683,24 @@ const ReportsRepo = {
       const client = await Backend.client();
       if (!client) throw new Error('Backend Supabase no disponible');
       const row = this._toRow(report);
+      /* Denuncias anónimas · el rol 'anon' puede INSERT pero NO SELECT
+         (policy reports_owner_select restringe a auth.uid()). Si hacemos
+         insert().select().single() después, Supabase devuelve 401 aunque
+         el INSERT haya tenido éxito. Detectar el caso y omitir el SELECT
+         de retorno · el report ya viene completo del cliente, no
+         necesitamos confirmación server-side. */
+      if (report.is_anonymous) {
+        const { error } = await client.from('reports').insert(row);
+        if (error) throw new Error(this._friendlyError(error));
+        const localAnon = Persist.get('reports', []);
+        localAnon.push(report);
+        Persist.set('reports', localAnon);
+        return report;
+      }
+      /* Autenticado · puede leer su propio insert. */
       const { data, error } = await client.from('reports').insert(row).select().single();
       if (error) throw new Error(this._friendlyError(error));
       const saved = this._fromRow(data);
-      /* Append al cache local sin esperar a refresh */
       const local = Persist.get('reports', []);
       local.push(saved);
       Persist.set('reports', local);
@@ -12048,7 +12062,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.26.0', step: 'matrix-score-count-admin-notify' });
+    Audit.log('app_init', 'system', null, { version: '0.26.1', step: 'anon-insert-no-select' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12257,6 +12271,33 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.26.1 · fix denuncia anónima · INSERT sin SELECT · 2026-05-26
+   Bug reportado · al enviar denuncia anónima, los correos a las
+   autoridades se enviaban correctamente PERO la pantalla mostraba
+   'Error al enviar' y la consola loggeaba:
+     reports?select=*:1  Failed to load resource: 401
+
+   Causa raíz · ReportsRepo.create hacía
+     client.from('reports').insert(row).select().single()
+   El INSERT funcionaba (policy reports_anon_insert permite anon
+   INSERT con is_anonymous=true and user_id is null), pero el
+   .select().single() del retorno requiere SELECT permission, y
+   la policy reports_owner_select solo permite SELECT al uid
+   propietario (que es null para anónimos) o a admin.
+
+   Resultado · 401 en el SELECT post-INSERT, error capturado por
+   _friendlyError, Toast con 'Error al enviar', UI quedaba en
+   estado roto aunque la denuncia SÍ se había guardado y los
+   correos ya se habían encolado.
+
+   Fix · detectar report.is_anonymous y hacer INSERT sin SELECT
+   en ese caso. El report ya viene completo del cliente (radicado,
+   delitos, banda, etc · todos client-generated), no necesitamos
+   confirmación server-side. Si Supabase rechaza el INSERT real,
+   el error sigue siendo capturado y propagado.
+
+   Versión 0.26.0 → 0.26.1 (patch).
+
    v0.26.0 · matriz score+count + notificación a admins · 2026-05-26
 
    1 · Matriz de riesgo · score Y count en cada celda
