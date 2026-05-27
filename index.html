@@ -3827,6 +3827,20 @@ const ReportsRepo = {
         /* Si hay >1 match ambiguo, no retornamos ninguno · el usuario
            debe usar el radicado completo del correo. */
       }
+      /* 3) Fallback al cache local · si el report tiene
+            _pending_supabase_sync=true (server rechazó al momento del envío),
+            el browser que envió aún puede consultar su propio radicado.
+            Limitación: otros browsers no verán este radicado hasta que se
+            sincronice al server. */
+      const localFallback = Persist.get('reports', []) || [];
+      const localMatch = localFallback.find(function(x) { return x.radicado === radicado; });
+      if (localMatch) {
+        return {
+          radicado: localMatch.radicado, delitos: localMatch.delitos, band: localMatch.band,
+          status: localMatch.status, created_at: localMatch.created_at,
+          _local_only: true  /* marca para que la UI muestre warning */
+        };
+      }
       return null;
     }
     /* localStorage · mismo patrón */
@@ -7232,11 +7246,18 @@ const Report = {
     return `ECO-${yyyymmdd}-${anchorArt}-${seq4}-${suffix}`;
   },
 
-  /* Envío async · STEP-104 · ahora pasa por ReportsRepo que decide
-     localStorage vs Supabase según Backend.isSupabase(). El rate limit
-     y la generación de radicado siguen siendo locales (sin red).
-     Si la inserción en Supabase falla por RLS u otra razón, el error
-     burbujea al handler de la review que muestra Toast. */
+  /* Envío async robusto · garantía: si el cliente generó un radicado
+     y los emails se encolaron, el reporte SIEMPRE queda persistido al
+     menos localmente. Orden de operaciones:
+       1. Generar radicado + construir report
+       2. PERSISTIR LOCAL primero (siempre éxito)
+       3. Sync al server best-effort · si falla marca _pending_supabase_sync
+       4. Encolar emails para outbox
+       5. Limpiar draft
+     Esto evita el caso 'el radicado existe en el correo pero no se
+     registró en ningún lado' que ocurría cuando el server rechazaba
+     y ReportsRepo.create lanzaba excepción antes de la persistencia
+     local. */
   async send() {
     this.checkRateLimit();
     const draft = Persist.get('draft');
@@ -7255,87 +7276,19 @@ const Report = {
     const masterEmail = authConfig.master_email;
     if (masterEmail) allEmails.add(masterEmail);
     const emailsArray = Array.from(allEmails);
-    /* Lista de admins · canal interno separado de las autoridades.
-       Filtramos los que ya están en emailsArray (master_email) para no
-       duplicar correo al mismo destinatario. */
     const adminNotify = (Array.isArray(authConfig.admin_notify) ? authConfig.admin_notify : [])
       .filter(function(e) { return e && !allEmails.has(e); });
 
-    /* Captura la sesión activa antes de los enqueues para poder enviar
-       confirmación al denunciante si tiene perfil (y la denuncia NO es
-       anónima). Esto cierra el bucle: el usuario recibe el radicado en
-       su correo, no solo en la pantalla. */
     const session = Auth.current();
 
-    /* Email body · STEP-204 ahora async porque incluye signed URLs */
-    const subject = `[${radicado}] Denuncia ambiental · ${Risk.bandLabel(draft.band)}`;
-    const body = await this.buildEmailBody(draft, radicado);
-    /* STEP-302 · meta enriquece template_params de EmailJS para que el
-       template del usuario pueda usar {{band_label}}, {{from_name}}, etc. */
-    const meta = {
-      band_label: Risk.bandLabel(draft.band),
-      from_name: 'Eco-Complaint',
-      reply_to: masterEmail || ''
-    };
-    emailsArray.forEach(function(email) {
-      Outbox.enqueue(email, subject, body, radicado, Object.assign({}, meta, { to_name: 'Autoridad ambiental' }));
-    });
-
-    /* Confirmación al denunciante · solo si tiene cuenta Y la denuncia
-       no es anónima. El email es distinto al de autoridades: tono
-       cercano, recordatorio del radicado, link a la consulta pública
-       (no a /mis-denuncias porque podría no estar logueado al abrirlo).
-       Si EmailJS no está configurado, queda pending en outbox como
-       los demás. */
-    if (session && session.email && !draft.isAnonymous) {
-      const reporterSubject = `Hemos recibido tu denuncia · radicado ${radicado}`;
-      const reporterBody = this.buildReporterEmailBody(draft, radicado, session);
-      Outbox.enqueue(session.email, reporterSubject, reporterBody, radicado, Object.assign({}, meta, {
-        to_name: session.name || 'Denunciante',
-        is_reporter_copy: true
-      }));
-    }
-
-    /* Notificación a administradores · canal interno SEPARADO del
-       master_email y de las autoridades externas. Útil para que el
-       equipo de la plataforma esté al tanto en tiempo real (supervisión
-       y validación de calidad). Si no hay admins configurados, no
-       hace nada. */
-    if (adminNotify.length > 0) {
-      const adminSubject = `[INTERNO · ${Risk.bandLabel(draft.band).toUpperCase()}] Nueva denuncia · ${radicado}`;
-      const adminBody = this.buildAdminEmailBody(draft, radicado, session);
-      adminNotify.forEach(function(email) {
-        Outbox.enqueue(email, adminSubject, adminBody, radicado, Object.assign({}, meta, {
-          to_name: 'Administrador',
-          is_admin_copy: true
-        }));
-      });
-    }
-
-    /* Disparar processQueue automáticamente solo si está configurado
-       Y no está pausado. Si está pausado, los items quedan pending y
-       el admin los procesa manualmente desde /admin/outbox. */
-    if (EmailService.isConfigured() && !EmailService.isPaused()) {
-      Outbox.processQueue().then(function(r) {
-        if (r.sent > 0) Toast.show('✓ ' + r.sent + ' notificación(es) enviada(s)', 'ok', 3500);
-        if (r.failed > 0) Toast.show('⚠ ' + r.failed + ' envío(s) fallaron · revisa /admin/outbox', 'error', 5000);
-      }).catch(function(e) { /* silencioso · errores ya van al outbox */ });
-    }
-
-    /* Crear report · STEP-203: limpiar _previewDataUrl (cache local
-       de preview durante el flujo) antes de persistir, para no
-       saturar la fila de Postgres con base64 que ya está en Storage. */
+    /* Limpiar _previewDataUrl (cache local de preview) antes de persistir */
     const cleanEvidence = (draft.evidence || []).map(function(ev) {
       const out = {};
-      Object.keys(ev).forEach(function(k) {
-        if (k !== '_previewDataUrl') out[k] = ev[k];
-      });
+      Object.keys(ev).forEach(function(k) { if (k !== '_previewDataUrl') out[k] = ev[k]; });
       return out;
     });
 
-    /* Enriquecer location con department/municipio si tiene coords.
-       Sincrono cuando el GeoJSON ya cargó (caso normal: load() en init).
-       Municipio queda pendiente para Nominatim si no hay GeoJSON local. */
+    /* Enriquecer location con department/municipio (sincrónico desde GeoJSON) */
     let enrichedLocation = draft.location;
     if (enrichedLocation && typeof enrichedLocation.lat === 'number') {
       const dep = GeoLookup.lookupDepartment(enrichedLocation.lat, enrichedLocation.lng);
@@ -7365,20 +7318,118 @@ const Report = {
       created_at: new Date().toISOString()
     };
 
-    /* Persistencia vía Repo · escribe al backend activo + refresca cache */
-    const saved = await ReportsRepo.create(report);
+    /* PASO 1 · Persistir local SIEMPRE primero · esto garantiza que aunque
+       todo lo demás falle, el reporte existe en el navegador del denunciante
+       y puede consultarse via /mis-denuncias o exportarse. */
+    const localCache = Persist.get('reports', []) || [];
+    localCache.push(report);
+    Persist.set('reports', localCache);
 
-    /* Limpiar draft y guardar último radicado para vista de éxito */
-    Persist.set('last_sent_radicado', saved.radicado);
+    /* PASO 2 · Sync al server best-effort · NO lanzar si falla.
+       ReportsRepo.create ya append a su propio cache local en éxito
+       (duplicando el push anterior), así que tras éxito dedup-amos.
+       En modo localStorage es no-op. */
+    let serverSynced = false;
+    let serverError = null;
+    if (Backend.isSupabase()) {
+      try {
+        await ReportsRepo.create(report);
+        serverSynced = true;
+        /* Dedup · ReportsRepo.create añadió otra entry al cache.
+           Removemos la duplicada manteniendo la más reciente (la del Repo,
+           que puede tener metadata server-side como id de Postgres). */
+        const fresh = Persist.get('reports', []) || [];
+        const dups = fresh.filter(function(r) { return r.radicado === radicado; });
+        if (dups.length > 1) {
+          /* Mantener solo el último · es el insertado por ReportsRepo */
+          const idx = fresh.findIndex(function(r) { return r.radicado === radicado; });
+          if (idx !== -1) fresh.splice(idx, 1);
+          Persist.set('reports', fresh);
+        }
+      } catch (e) {
+        serverError = e.message || String(e);
+        console.warn('[Report.send] server sync falló · queda local:', serverError);
+        /* Marcar el report local como pending sync · admin puede re-syncar después */
+        const stillLocal = Persist.get('reports', []) || [];
+        const idx = stillLocal.findIndex(function(r) { return r.radicado === radicado; });
+        if (idx !== -1) {
+          stillLocal[idx]._pending_supabase_sync = true;
+          stillLocal[idx]._sync_error = serverError;
+          Persist.set('reports', stillLocal);
+        }
+      }
+    } else {
+      serverSynced = true;  /* modo local · el cache ES el "server" */
+    }
+
+    /* PASO 3 · Email body + meta · construimos DESPUÉS de persistir
+       para que aunque buildEmailBody truene, el reporte ya está salvo. */
+    const subject = `[${radicado}] Denuncia ambiental · ${Risk.bandLabel(draft.band)}`;
+    let body = '';
+    try { body = await this.buildEmailBody(draft, radicado); }
+    catch (e) { body = 'Cuerpo no disponible · ' + (e.message || e); }
+    const meta = {
+      band_label: Risk.bandLabel(draft.band),
+      from_name: 'Eco-Complaint',
+      reply_to: masterEmail || ''
+    };
+
+    /* PASO 4 · Encolar correos */
+    emailsArray.forEach(function(email) {
+      Outbox.enqueue(email, subject, body, radicado, Object.assign({}, meta, { to_name: 'Autoridad ambiental' }));
+    });
+    if (session && session.email && !draft.isAnonymous) {
+      const reporterSubject = `Hemos recibido tu denuncia · radicado ${radicado}`;
+      let reporterBody = '';
+      try { reporterBody = this.buildReporterEmailBody(draft, radicado, session); }
+      catch (e) { reporterBody = 'Cuerpo no disponible · ' + (e.message || e); }
+      Outbox.enqueue(session.email, reporterSubject, reporterBody, radicado, Object.assign({}, meta, {
+        to_name: session.name || 'Denunciante',
+        is_reporter_copy: true
+      }));
+    }
+    if (adminNotify.length > 0) {
+      const adminSubject = `[INTERNO · ${Risk.bandLabel(draft.band).toUpperCase()}] Nueva denuncia · ${radicado}`;
+      let adminBody = '';
+      try { adminBody = this.buildAdminEmailBody(draft, radicado, session); }
+      catch (e) { adminBody = 'Cuerpo no disponible · ' + (e.message || e); }
+      adminNotify.forEach(function(email) {
+        Outbox.enqueue(email, adminSubject, adminBody, radicado, Object.assign({}, meta, {
+          to_name: 'Administrador',
+          is_admin_copy: true
+        }));
+      });
+    }
+
+    /* PASO 5 · Disparar processQueue automático si EmailJS está OK */
+    if (EmailService.isConfigured() && !EmailService.isPaused()) {
+      Outbox.processQueue().then(function(r) {
+        if (r.sent > 0) Toast.show('✓ ' + r.sent + ' notificación(es) enviada(s)', 'ok', 3500);
+        if (r.failed > 0) Toast.show('⚠ ' + r.failed + ' envío(s) fallaron · revisa /admin/outbox', 'error', 5000);
+      }).catch(function() {});
+    }
+
+    /* PASO 6 · Limpieza · solo después de que TODO está en marcha */
+    Persist.set('last_sent_radicado', radicado);
     Persist.remove('draft');
     Tree.state = null;
 
     Audit.log('report_send', 'report', radicado, {
       delitos: draft.delitos, band: draft.band,
-      emails_count: emailsArray.length, evidence_count: report.evidence.length
+      emails_count: emailsArray.length,
+      evidence_count: report.evidence.length,
+      server_synced: serverSynced,
+      server_error: serverError
     });
     Bus.emit('report:sent', report);
-    if (typeof Metrics !== 'undefined') Metrics.event('report_sent', { band: draft.band, emails: emailsArray.length, evidence: report.evidence.length });
+    if (typeof Metrics !== 'undefined') Metrics.event('report_sent', { band: draft.band, emails: emailsArray.length, evidence: report.evidence.length, synced: serverSynced });
+
+    /* Retornar el report enriquecido con la marca de sync · la UI del
+       Review handler decide si mostrar toast warm de fallback. */
+    if (!serverSynced && Backend.isSupabase()) {
+      report._pending_supabase_sync = true;
+      report._sync_error = serverError;
+    }
     return report;
   },
 
@@ -12360,7 +12411,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.28.0', step: 'production-cleanup-outbox-cloud' });
+    Audit.log('app_init', 'system', null, { version: '0.28.1', step: 'send-robust-local-first' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12569,6 +12620,45 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.28.1 · envío robusto local-first · 2026-05-27
+   Bug reportado · a veces no se envían los reportes, el radicado
+   se genera pero NO se registra en ningún lado y la consulta
+   pública devuelve 'Radicado no encontrado'.
+
+   Causa raíz · Report.send tenía el orden:
+     generar radicado → encolar emails → ReportsRepo.create(server)
+   Si ReportsRepo.create lanzaba excepción (RLS, network, etc), los
+   emails YA estaban encolados (mencionando el radicado) pero el
+   reporte NO se persistía ni siquiera localmente. El usuario veía
+   'Error al enviar', reintentaba, generaba un NUEVO radicado, y
+   los emails de la primera tentativa quedaban en outbox sin
+   reporte respaldatorio.
+
+   Fix · reorden completo con garantía local-first:
+     1. Generar radicado + construir report completo
+     2. PERSISTIR LOCAL primero (Persist.set 'reports') · siempre
+        éxito en localStorage o memoria fallback
+     3. Sync best-effort al server (Supabase) en try/catch · si
+        falla, marca _pending_supabase_sync + _sync_error en el
+        report local pero NO lanza excepción
+     4. Encolar emails DESPUÉS de persistir
+     5. processQueue automático si EmailJS está OK
+     6. Limpiar draft y last_sent_radicado SOLO al final
+     7. Audit.log incluye server_synced para diagnóstico
+
+   Cualquier error en buildEmailBody / buildReporterEmailBody /
+   buildAdminEmailBody se atrapa con try/catch local · el body
+   queda como 'Cuerpo no disponible · <error>' pero el report y
+   los demás emails se siguen procesando.
+
+   Fallback adicional en publicLookup:
+   + Si el server no encuentra el radicado Y el cliente lo tiene en
+     cache local con _pending_supabase_sync=true, retorna el match
+     local con marca _local_only:true para que el SentView / consulta
+     pueda mostrar el reporte aunque el server aún no lo conozca.
+
+   Versión 0.28.0 → 0.28.1 (patch).
+
    v0.28.0 · limpieza producción + outbox cloud · 2026-05-26
    Pase a producción · cinco limpiezas visibles y un fix crítico
    estructural en outbox.
