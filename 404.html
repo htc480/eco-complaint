@@ -55,8 +55,14 @@
 
   /* Extraer la ruta "lógica" después del base path */
   var logicalPath = path;
-  if (basePath !== '/' && path.indexOf(basePath) === 0) {
-    logicalPath = '/' + path.slice(basePath.length);
+  if (basePath !== '/') {
+    if (path.indexOf(basePath) === 0) {
+      logicalPath = '/' + path.slice(basePath.length);
+    } else if (path + '/' === basePath) {
+      /* path es la raíz del repo SIN slash final (ej. /eco-complaint).
+         Sin esto se redirigía a #/eco-complaint (ruta SPA inexistente). */
+      logicalPath = '/';
+    }
   }
   /* Limpiar index.html residual */
   logicalPath = logicalPath.replace(/\/index\.html?$/, '/');
