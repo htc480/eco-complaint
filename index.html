@@ -3433,7 +3433,11 @@ const Audit = {
       timestamp: new Date().toISOString(),
       user_id:   session ? session.uid : null,
       action: action, entity: entity, entity_id: entity_id, details: details,
-      ip:         isAnonymous ? null : '127.0.0.1',
+      /* El cliente NO puede conocer su IP real · fabricar '127.0.0.1'
+         contaminaba el audit_log (relevante para la trazabilidad de la
+         tesis). Queda null; si se requiere IP real, debe capturarla el
+         servidor (trigger/edge function), no el navegador. */
+      ip:         null,
       user_agent: isAnonymous ? null : navigator.userAgent
     };
     /* 1) cache local · siempre */
@@ -4085,7 +4089,7 @@ const ReportsRepo = {
     }
     if (m.includes('network') || m.includes('fetch')) return 'Error de red · revisa tu conexión y reintenta';
     if (m.includes('jwt') || m.includes('expired')) return 'Sesión expirada · vuelve a iniciar sesión';
-    return err.message || 'Error inesperado al guardar';
+    return (err && err.message) || 'Error inesperado al guardar';
   }
 };
 
@@ -4499,7 +4503,7 @@ const ConfigRepo = {
     const m = (err && err.message || '').toLowerCase();
     if (m.includes('row-level security')) return 'No tienes permisos de admin para modificar la configuración';
     if (m.includes('network')) return 'Error de red al guardar la configuración';
-    return err.message || 'Error al guardar configuración';
+    return (err && err.message) || 'Error al guardar configuración';
   }
 };
 
@@ -5085,14 +5089,34 @@ const Router = {
 
   init() { window.addEventListener('hashchange', () => this.resolve()); this.resolve(); },
 
-  /* Llamado por init() tras Auth.restore() · destraba rutas protegidas
-     que quedaron en hold durante el cold start. */
+  /* Llamado por init() cuando Auth.restore() REALMENTE terminó (con o sin
+     sesión). Destraba rutas protegidas en hold y recupera la ruta
+     intencionada · si el watchdog ya había redirigido (cold start lento),
+     navegamos a ella ahora que la sesión es conocida, en vez de dejar al
+     admin legítimo expulsado en home. */
   authReady() {
     this._authReady = true;
     if (this._pendingRoute) {
+      var p = this._pendingRoute;
       this._pendingRoute = null;
-      this.resolve();
+      if (('#' + p) !== window.location.hash) this.navigate(p);
+      else this.resolve();
     }
+  },
+
+  /* Llamado SOLO por el watchdog de init() si Auth.restore tarda demasiado.
+     Libera el render para no quedar en skeleton infinito, PERO conserva
+     _pendingRoute a propósito: cuando restore llegue (cold start de Supabase
+     puede ser 10-30s) authReady() recupera la ruta. Si la ruta requería
+     sesión y aún no la hay, vamos a login sin error ruidoso. */
+  authTimeout() {
+    if (this._authReady) return;
+    this._authReady = true;
+    if (this._pendingRoute && !Auth.current()) {
+      var r = this.routes.find(x => x.path === this._pendingRoute);
+      if (r && r.requires) { this.navigate('/iniciar-sesion'); return; }
+    }
+    this.resolve();
   },
 
   navigate(path) { window.location.hash = '#' + path; },
@@ -5716,7 +5740,12 @@ const Probability = {
     const draft = Persist.get('draft');
     if (!draft || !draft.probabilityAnswers) return null;
     const answers = draft.probabilityAnswers;
-    if (answers.some(a => a === null)) return null;
+    /* Validar que TODAS las respuestas sean enteros válidos 1-5. Antes el
+       guard solo descartaba null: un valor NaN/string/fuera de rango (draft
+       manipulado o migrado) producía score NaN, y Risk.band(NaN) caía en el
+       'else' → clasificaba la denuncia como BAJO en silencio. */
+    if (answers.length !== this.questions.length) return null;
+    if (answers.some(a => !Number.isInteger(a) || a < 1 || a > 5)) return null;
     const weighted = this.questions.reduce((sum, q, i) => sum + answers[i] * q.weight, 0);
     return Math.max(1, Math.min(5, Math.round(weighted)));
   },
@@ -5857,11 +5886,11 @@ const Modal = {
       root.setAttribute('role', 'presentation');
       root.innerHTML = `
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-          <h3 id="modal-title">${title}</h3>
-          <p>${body}</p>
+          <h3 id="modal-title">${UI.escapeHtml(title)}</h3>
+          <p>${UI.escapeHtml(body)}</p>
           <div class="modal-actions">
-            <button class="btn btn-ghost" data-modal-cancel>${cancelText}</button>
-            <button class="btn btn-${danger ? 'warning' : 'primary'}" data-modal-confirm>${confirmText}</button>
+            <button class="btn btn-ghost" data-modal-cancel>${UI.escapeHtml(cancelText)}</button>
+            <button class="btn btn-${danger ? 'warning' : 'primary'}" data-modal-confirm>${UI.escapeHtml(confirmText)}</button>
           </div>
         </div>
       `;
@@ -5965,7 +5994,7 @@ const Score = {
         <div class="authorities-section">
           <h4>${I18n.t('score.authorities.title')}</h4>
           <p>${I18n.t('score.authorities.lead')}</p>
-          ${cumulativeAuthorities.map(a => this.authorityCard(a)).join('')}
+          ${(function(){ var _seen = new Set(); return cumulativeAuthorities.map(a => Score.authorityCard(a, _seen)).join(''); })()}
           <div class="acumulacion-note">${I18n.t('score.acumulacion')}</div>
         </div>
 
@@ -6025,21 +6054,35 @@ const Score = {
     return html;
   },
 
-  authorityCard(a) {
-    const emailsHtml = (a.emails && a.emails.length)
-      ? `<div class="authority-emails">${a.emails.map(e => `<code>${e}</code>`).join('')}</div>`
-      : `<div class="authority-emails"><code style="color: var(--text-muted); border-style: dashed;">Sin correos configurados — ver Admin / Configuración</code></div>`;
+  /* seenEmails (opcional) · Set para deduplicar correos entre tarjetas:
+     como el direccionamiento es ACUMULATIVO y config.authorities ya
+     pre-incluye las bandas inferiores, sin dedup el mismo correo (p.ej.
+     car-regional) aparecía repetido en varias tarjetas. Cada correo se
+     muestra solo en la banda más baja donde aparece. */
+  authorityCard(a, seenEmails) {
+    const rawEmails = a.emails || [];
+    const emails = rawEmails.filter(function(e) {
+      if (!seenEmails) return true;
+      if (seenEmails.has(e)) return false;
+      seenEmails.add(e);
+      return true;
+    });
+    const emailsHtml = emails.length
+      ? `<div class="authority-emails">${emails.map(e => `<code>${UI.escapeHtml(e)}</code>`).join('')}</div>`
+      : (rawEmails.length
+          ? `<div class="authority-emails"><code style="color: var(--text-muted); border-style: dashed;">Ya notificada en una banda inferior</code></div>`
+          : `<div class="authority-emails"><code style="color: var(--text-muted); border-style: dashed;">Sin correos configurados — ver Admin / Configuración</code></div>`);
     return `
       <div class="authority-card">
         <div class="authority-icon">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18M5 21V7l8-4v18M19 21V11l-6-4"/></svg>
         </div>
         <div class="authority-info">
-          <strong>${a.label || ''}</strong>
-          <p>${a.full || ''}</p>
-          <p style="color: var(--text); margin-top: 6px;">${a.action || ''}</p>
+          <strong>${UI.escapeHtml(a.label || '')}</strong>
+          <p>${UI.escapeHtml(a.full || '')}</p>
+          <p style="color: var(--text); margin-top: 6px;">${UI.escapeHtml(a.action || '')}</p>
           <div class="authority-meta">
-            <span><strong>Urgencia:</strong> ${a.urgency || 'No definida'}</span>
+            <span><strong>Urgencia:</strong> ${UI.escapeHtml(a.urgency || 'No definida')}</span>
             <span><strong>Banda:</strong> ${Risk.bandLabel(a.band)}</span>
           </div>
           ${emailsHtml}
@@ -6574,8 +6617,12 @@ const LocationView = {
   },
 
   initMap(draft) {
-    const startLat = (draft && draft.location && draft.location.lat) || 4.6097;
-    const startLng = (draft && draft.location && draft.location.lng) || -74.0817;
+    /* typeof number en vez de || · lat 0 (ecuador · territorio colombiano
+       válido en Putumayo/Amazonas) es falsy y se reemplazaba por Bogotá,
+       perdiendo la ubicación real. */
+    const hasCoord = draft && draft.location && typeof draft.location.lat === 'number';
+    const startLat = hasCoord ? draft.location.lat : 4.6097;
+    const startLng = hasCoord && typeof draft.location.lng === 'number' ? draft.location.lng : -74.0817;
     MapWidget.init('loc-map', startLat, startLng);
     /* Esperar a que el mapa esté listo antes de hidratar */
     setTimeout(() => {
@@ -6664,7 +6711,16 @@ const Evidence = {
       evidence.dataUrl = dataUrl;
     }
     draft.evidence.push(evidence);
-    Persist.set('draft', draft);
+    const saved = Persist.set('draft', draft);
+    if (!saved) {
+      /* Persist.set devolvió false → cuota de localStorage llena (típico
+         con evidencias base64 grandes en modo local). Sin esta guarda, la
+         evidencia "desaparecía" en silencio al re-leer el draft. Revertimos
+         el push (el draft previo sí cabía) y avisamos al usuario. */
+      draft.evidence.pop();
+      Persist.set('draft', draft);
+      throw { msg: 'Almacenamiento local lleno · no se pudo guardar esta evidencia. Elimina alguna evidencia previa o reduce su tamaño.' };
+    }
     Audit.log('evidence_add', 'report', evidence.id, {
       name: file.name, type: type, size: file.size,
       backend: Backend.isSupabase() ? 'supabase' : 'local'
@@ -6942,9 +6998,9 @@ const Outbox = {
          timestamp desc. Iteramos en reverse para que el último estado
          de cada id sobrescriba al anterior cuando reconstruyamos. */
       const { data, error } = await client.from('audit_log')
-        .select('action, entity_id, details, ts, user_id')
+        .select('action, entity_id, details, timestamp, user_id')
         .eq('entity', 'email')
-        .order('ts', { ascending: false })
+        .order('timestamp', { ascending: false })
         .limit(limit);
       if (error) {
         /* RLS o algo · fallback a cache local */
@@ -6964,7 +7020,7 @@ const Outbox = {
             body: d.body_preview || '',
             report_radicado: d.radicado || '',
             meta: d.meta || {},
-            created_at: row.ts,
+            created_at: row.timestamp,
             sent_at: null,
             attempts: 0,
             last_error: null,
@@ -6996,62 +7052,97 @@ const Outbox = {
     }
   },
 
-  /* Procesa todos los items pending con EmailService. Devuelve resumen
-     { sent, failed, skipped }. Si EmailService no está configurado,
-     todos quedan skipped (siguen pending para reintento manual). */
+  /* Lock de ejecución · garantiza que processQueue y retry NUNCA corran
+     solapados. Sin esto, dos invocaciones (p.ej. el auto-envío tras
+     Report.send + el botón "Procesar cola ahora", o dos denuncias
+     seguidas) capturaban el mismo snapshot de pendientes y enviaban el
+     mismo correo dos veces (EmailJS no recibe idempotency key). */
+  _processing: false,
+
+  /* Procesa los items pending con EmailService (y los failed si
+     opts.includeFailed). Devuelve resumen { sent, failed, skipped }.
+     Si EmailService no está configurado, todos quedan skipped (siguen
+     pending para reintento manual). */
   async processQueue(opts) {
     opts = opts || {};
     const onProgress = opts.onProgress || function(){};
-    const ob = Persist.get('outbox', []);
-    const pending = ob.filter(function(m) { return m.status === 'pending'; });
-    const result = { total: pending.length, sent: 0, failed: 0, skipped: 0 };
-    if (pending.length === 0) return result;
-    if (!EmailService.isConfigured()) {
-      result.skipped = pending.length;
-      return result;
-    }
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      this.update(item.id, { status: 'sending', attempts: (item.attempts || 0) + 1 });
-      try {
-        const r = await EmailService.sendOne(item);
-        if (r.ok) {
-          this.update(item.id, { status: 'sent', sent_at: new Date().toISOString(), last_error: null });
-          result.sent++;
-        } else {
-          this.update(item.id, { status: 'failed', last_error: r.error });
+    if (this._processing) return { total: 0, sent: 0, failed: 0, skipped: 0, busy: true };
+    this._processing = true;
+    try {
+      /* Recuperación de huérfanos · un item queda en 'sending' para
+         siempre si la pestaña se cerró a mitad del await anterior. Como
+         el lock garantiza que aquí NO hay otro ciclo en curso, cualquier
+         'sending' es huérfano → vuelve a 'pending' para reintentarse. */
+      (Persist.get('outbox', []) || [])
+        .filter(function(m) { return m.status === 'sending'; })
+        .forEach(function(m) { Outbox.update(m.id, { status: 'pending' }); });
+
+      const reprocessFailed = opts.includeFailed === true;
+      const queue = (Persist.get('outbox', []) || []).filter(function(m) {
+        return m.status === 'pending' || (reprocessFailed && m.status === 'failed');
+      });
+      const result = { total: queue.length, sent: 0, failed: 0, skipped: 0 };
+      if (queue.length === 0) return result;
+      if (!EmailService.isConfigured()) {
+        result.skipped = queue.length;
+        return result;
+      }
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        /* Re-leer estado actual antes de marcar 'sending' · si otra ruta
+           ya lo envió/está enviando, saltar (defensa extra al lock). */
+        const fresh = (Persist.get('outbox', []) || []).find(function(m) { return m.id === item.id; });
+        if (!fresh || fresh.status === 'sent' || fresh.status === 'sending') { result.skipped++; continue; }
+        this.update(item.id, { status: 'sending', attempts: (fresh.attempts || 0) + 1 });
+        try {
+          const r = await EmailService.sendOne(item);
+          if (r.ok) {
+            this.update(item.id, { status: 'sent', sent_at: new Date().toISOString(), last_error: null });
+            result.sent++;
+          } else {
+            this.update(item.id, { status: 'failed', last_error: r.error });
+            result.failed++;
+          }
+        } catch (e) {
+          this.update(item.id, { status: 'failed', last_error: e.message || String(e) });
           result.failed++;
         }
-      } catch (e) {
-        this.update(item.id, { status: 'failed', last_error: e.message || String(e) });
-        result.failed++;
+        onProgress({ done: i + 1, total: queue.length, sent: result.sent, failed: result.failed });
       }
-      onProgress({ done: i + 1, total: pending.length, sent: result.sent, failed: result.failed });
+      Audit.log('outbox_process', 'system', null, result);
+      Bus.emit('outbox:processed', result);
+      return result;
+    } finally {
+      this._processing = false;
     }
-    Audit.log('outbox_process', 'system', null, result);
-    Bus.emit('outbox:processed', result);
-    return result;
   },
 
-  /* Reintenta un item failed o uno individual aún pending. */
+  /* Reintenta un item failed o uno individual aún pending. Comparte el
+     lock con processQueue para no solapar envíos del mismo item. */
   async retry(id) {
     const ob = Persist.get('outbox', []);
     const item = ob.find(function(m) { return m.id === id; });
     if (!item) return { ok: false, error: 'no_item' };
     if (item.status === 'sent') return { ok: true, alreadySent: true };
     if (!EmailService.isConfigured()) return { ok: false, error: 'no_config' };
-    this.update(id, { status: 'sending', attempts: (item.attempts || 0) + 1 });
+    if (this._processing) return { ok: false, error: 'busy' };
+    this._processing = true;
     try {
-      const r = await EmailService.sendOne(item);
-      if (r.ok) {
-        this.update(id, { status: 'sent', sent_at: new Date().toISOString(), last_error: null });
-        return { ok: true };
+      this.update(id, { status: 'sending', attempts: (item.attempts || 0) + 1 });
+      try {
+        const r = await EmailService.sendOne(item);
+        if (r.ok) {
+          this.update(id, { status: 'sent', sent_at: new Date().toISOString(), last_error: null });
+          return { ok: true };
+        }
+        this.update(id, { status: 'failed', last_error: r.error });
+        return { ok: false, error: r.error };
+      } catch (e) {
+        this.update(id, { status: 'failed', last_error: e.message || String(e) });
+        return { ok: false, error: e.message || String(e) };
       }
-      this.update(id, { status: 'failed', last_error: r.error });
-      return { ok: false, error: r.error };
-    } catch (e) {
-      this.update(id, { status: 'failed', last_error: e.message || String(e) });
-      return { ok: false, error: e.message || String(e) };
+    } finally {
+      this._processing = false;
     }
   }
 };
@@ -7259,13 +7350,19 @@ const Report = {
      y ReportsRepo.create lanzaba excepción antes de la persistencia
      local. */
   async send() {
-    this.checkRateLimit();
     const draft = Persist.get('draft');
     if (!draft) throw new Error('No hay borrador');
+    /* Validación de integridad ANTES del rate limit · no consumir cupo
+       por un draft inválido, y no radicar denuncias corruptas. */
+    if (!Array.isArray(draft.delitos) || draft.delitos.length === 0) throw new Error('La denuncia no tiene delitos identificados');
+    if (draft.probability == null || draft.score == null || !draft.band) throw new Error('Falta la evaluación de probabilidad · vuelve al paso correspondiente');
+    this.checkRateLimit();
     const delitos = Persist.get('delitos');
-    const sevs = draft.delitos.map(a => delitos[a].sev);
+    /* Guard · ignorar artículos ausentes del catálogo (draft legacy/corrupto)
+       en vez de lanzar TypeError al leer .sev de undefined. */
+    const sevs = draft.delitos.map(a => (delitos[a] ? delitos[a].sev : 0));
     const sevMax = Math.max(...sevs);
-    const anchorArt = draft.delitos.find(a => delitos[a].sev === sevMax);
+    const anchorArt = draft.delitos.find(a => delitos[a] && delitos[a].sev === sevMax) || draft.delitos[0];
     const radicado = this.generateRadicado(anchorArt);
 
     /* Resolver autoridades + master email + lista de admins notificados */
@@ -7406,7 +7503,7 @@ const Report = {
       Outbox.processQueue().then(function(r) {
         if (r.sent > 0) Toast.show('✓ ' + r.sent + ' notificación(es) enviada(s)', 'ok', 3500);
         if (r.failed > 0) Toast.show('⚠ ' + r.failed + ' envío(s) fallaron · revisa /admin/outbox', 'error', 5000);
-      }).catch(function() {});
+      }).catch(function(e) { console.warn('[Report.send] auto-process outbox:', e && e.message || e); });
     }
 
     /* PASO 6 · Limpieza · solo después de que TODO está en marcha */
@@ -7682,7 +7779,7 @@ const Review = {
     /* Severidad ancla = delito con mayor severidad (para destacar) */
     const arts = data.delitos || [];
     const sevsByArt = arts.map(function(a) { return { art: a, sev: delitos[a] ? delitos[a].sev : 0 }; });
-    const maxSev = Math.max.apply(null, sevsByArt.map(function(x) { return x.sev; })) || data.severity;
+    const maxSev = sevsByArt.length ? Math.max.apply(null, sevsByArt.map(function(x) { return x.sev; })) : (data.severity || 0);
     const anchorArt = (sevsByArt.find(function(x) { return x.sev === maxSev; }) || {}).art;
 
     /* Probabilidad por dimensión */
@@ -7703,8 +7800,8 @@ const Review = {
     /* Ubicación */
     const locStr = data.location
       ? (data.location.text
-          ? data.location.text
-          : 'Coordenadas: ' + data.location.lat.toFixed(5) + ', ' + data.location.lng.toFixed(5) + ' (' + (data.location.source || 'sin fuente') + ')')
+          ? UI.escapeHtml(data.location.text)
+          : 'Coordenadas: ' + data.location.lat.toFixed(5) + ', ' + data.location.lng.toFixed(5) + ' (' + UI.escapeHtml(data.location.source || 'sin fuente') + ')')
       : '<span class="muted">Sin ubicación</span>';
 
     /* Evidencias · thumbs con src directa o lazy via path */
@@ -7716,7 +7813,7 @@ const Review = {
           const srcAttr = src ? ' src="' + src + '"' : '';
           return '<div class="review-evidence-thumb">' +
             (ev.type === 'image'
-              ? '<img' + srcAttr + pathAttr + ' alt="' + (ev.name || '') + '">'
+              ? '<img' + srcAttr + pathAttr + ' alt="' + UI.escapeHtml(ev.name || '') + '">'
               : '<video' + srcAttr + pathAttr + ' muted></video>') +
             '</div>';
         }).join('') + '</div>' +
@@ -7751,7 +7848,8 @@ const Review = {
     }).join('');
 
     /* Autoridades acumulativas · una tarjeta por banda escalonada */
-    const authCards = cumulative.map(function(a) { return Score.authorityCard(a); }).join('');
+    const _seenAuthEmails = new Set();
+    const authCards = cumulative.map(function(a) { return Score.authorityCard(a, _seenAuthEmails); }).join('');
 
     return [
       bandHero,
@@ -7789,7 +7887,7 @@ const Review = {
         '<div class="summary-section">' +
           '<div class="summary-section-head"><span class="step-pin">✎</span><h3>Tu descripción del hecho</h3></div>' +
           '<div class="body" style="white-space: pre-wrap; background: var(--bg-subtle); padding: 12px 16px; border-radius: var(--r-md)">' +
-          description + '</div>' +
+          UI.escapeHtml(description) + '</div>' +
         '</div>'
       ) : '',
 
@@ -7798,7 +7896,7 @@ const Review = {
         '<p class="soft">Las autoridades se notifican de forma <strong>acumulativa</strong> según la banda de riesgo: cada banda más alta suma autoridades adicionales a las de las bandas inferiores.</p>',
         '<div class="authorities-grid">' + authCards + '</div>',
         '<div class="master-email-callout">',
-          '<strong>📬 Correo maestro:</strong> <code>' + (masterEmail || 'no configurado') + '</code>',
+          '<strong>📬 Correo maestro:</strong> <code>' + UI.escapeHtml(masterEmail || 'no configurado') + '</code>',
           '<p class="soft" style="font-size: 12px; margin: 4px 0 0">Eco-Complaint guarda copia de toda denuncia para trazabilidad y archivo central.</p>',
         '</div>',
       '</div>'
@@ -7811,6 +7909,15 @@ const Review = {
     if (!draft || !draft.delitos || draft.delitos.length === 0) {
       Toast.show('No hay denuncia en progreso', 'error');
       Router.navigate('/denunciar'); return;
+    }
+    /* Guard de integridad · severidad/probabilidad/banda se calculan en
+       el paso de probabilidad. Si se llegó aquí por deep-link (#/denunciar/
+       revision) saltándose ese paso, el draft no tiene band/score y se
+       radicaría una denuncia con banda indefinida y SIN autoridades
+       notificadas. Redirigir al paso faltante en vez de continuar. */
+    if (draft.probability == null || draft.score == null || !draft.band) {
+      Toast.show('Completa la evaluación de probabilidad antes de revisar', 'error');
+      Router.navigate('/denunciar/probabilidad'); return;
     }
 
     const summaryHtml = this.buildSummaryHtml(draft, { mode: 'draft', mapId: 'review-mini-map' });
@@ -8159,6 +8266,17 @@ const PdfGen = {
     let y = MARGIN;
 
     /* Helpers */
+    /* Transliterador para jsPDF · las fuentes built-in (Helvetica/Courier)
+       solo cubren Latin-1 (0-255). Caracteres fuera de ese rango (emoji,
+       flechas, comillas tipográficas) salían como cajas/basura en el
+       comprobante. Conserva los acentos del español (sí están en Latin-1)
+       y degrada el resto a ASCII o lo descarta. */
+    const pdfSafe = (s) => String(s == null ? '' : s)
+      .replace(/[‘’]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/[–—]/g, '-')
+      .replace(/…/g, '...')
+      .replace(/[^\x00-\xFF]/g, '');
     const setColor = (rgb) => doc.setTextColor(rgb[0], rgb[1], rgb[2]);
     const setFillColor = (rgb) => doc.setFillColor(rgb[0], rgb[1], rgb[2]);
     const COLOR_BRAND = [46, 170, 112];
@@ -8322,7 +8440,7 @@ const PdfGen = {
     /* DELITOS */
     sectionHeading(`Delitos identificados (${report.delitos.length})`);
     report.delitos.forEach(art => {
-      const d = delitos[art];
+      const d = delitos[art] || {};   /* guard · artículo ausente del catálogo no debe abortar el PDF */
       checkPageBreak(14);
       setFillColor(COLOR_TEXT);
       doc.roundedRect(MARGIN, y - 2, 22, 6, 1, 1, 'F');
@@ -8331,10 +8449,10 @@ const PdfGen = {
       doc.text(`Art. ${art}`, MARGIN + 11, y + 2, { align: 'center' });
       setColor(COLOR_TEXT);
       doc.setFont('helvetica', 'bold'); doc.setFontSize(10);
-      doc.text(d.name, MARGIN + 25, y + 2);
+      doc.text(pdfSafe(d.name || ('Artículo ' + art)), MARGIN + 25, y + 2);
       setColor(COLOR_SOFT);
       doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
-      doc.text(`${d.cat} · Severidad ${d.sev}/5 · Prisión ${d.prision} · Multa ${d.multa}`, MARGIN + 25, y + 6);
+      doc.text(`${pdfSafe(d.cat || '—')} · Severidad ${d.sev || '?'}/5 · Prisión ${d.prision || '—'} · Multa ${d.multa || '—'}`, MARGIN + 25, y + 6);
       y += 11;
     });
     y += 2;
@@ -8375,9 +8493,9 @@ const PdfGen = {
       if (report.location.lat) {
         textBody(`Coordenadas: ${report.location.lat.toFixed(6)}, ${report.location.lng.toFixed(6)}`, { bold: true });
         textBody(`Fuente: ${report.location.source === 'gps' ? 'GPS del denunciante' : report.location.source === 'manual_map' ? 'Mapa manual' : report.location.source}`, { color: COLOR_SOFT, size: 9 });
-        if (report.location.text) textBody(`Descripción: ${report.location.text}`);
+        if (report.location.text) textBody(`Descripción: ${pdfSafe(report.location.text)}`);
       } else if (report.location.text) {
-        textBody(report.location.text);
+        textBody(pdfSafe(report.location.text));
         textBody(`Fuente: descripción textual`, { color: COLOR_SOFT, size: 9 });
       }
     } else {
@@ -8392,10 +8510,10 @@ const PdfGen = {
         checkPageBreak(7);
         setColor(COLOR_TEXT);
         doc.setFont('helvetica', 'bold'); doc.setFontSize(9);
-        doc.text(`${i + 1}. ${ev.name}`, MARGIN, y);
+        doc.text(`${i + 1}. ${pdfSafe(ev.name)}`, MARGIN, y);
         setColor(COLOR_SOFT);
         doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
-        doc.text(`${ev.type} · ${Math.round(ev.size / 1024)} KB${ev.description ? ' · "' + ev.description + '"' : ''}`, MARGIN, y + 4);
+        doc.text(`${ev.type} · ${Math.round(ev.size / 1024)} KB${ev.description ? ' · "' + pdfSafe(ev.description) + '"' : ''}`, MARGIN, y + 4);
         y += 8;
       });
     } else {
@@ -8448,7 +8566,7 @@ const PdfGen = {
         /* Pie de imagen · nombre + descripción */
         setColor(COLOR_SOFT);
         doc.setFont('helvetica', 'normal'); doc.setFontSize(7);
-        const captionText = `${i + 1}. ${ev.name}${ev.description ? ' — ' + ev.description : ''}`;
+        const captionText = pdfSafe(`${i + 1}. ${ev.name}${ev.description ? ' — ' + ev.description : ''}`);
         const captionLines = doc.splitTextToSize(captionText, cellW - 4);
         doc.text(captionLines.slice(0, 1)[0] || '', x + 2, y + fit.h + 4.5);
 
@@ -8481,7 +8599,7 @@ const PdfGen = {
     /* DESCRIPCIÓN */
     if (report.reporter_description) {
       sectionHeading('Descripción del denunciante');
-      textBody(report.reporter_description, { color: COLOR_TEXT });
+      textBody(pdfSafe(report.reporter_description), { color: COLOR_TEXT });
       y += 2;
     }
 
@@ -8959,8 +9077,8 @@ const Contact = {
           <div class="contact-info-head">
             <div class="contact-mark">Eco</div>
             <div>
-              <h2>${cfg.org_name}</h2>
-              <div class="soft">${cfg.tagline}</div>
+              <h2>${UI.escapeHtml(cfg.org_name)}</h2>
+              <div class="soft">${UI.escapeHtml(cfg.tagline)}</div>
             </div>
           </div>
 
@@ -8970,7 +9088,7 @@ const Contact = {
             </div>
             <div class="contact-row-body">
               <div class="contact-row-label">Teléfono general</div>
-              <div class="contact-row-value"><a href="tel:${cfg.phone.replace(/[^0-9+]/g, '')}">${cfg.phone}</a></div>
+              <div class="contact-row-value"><a href="tel:${cfg.phone.replace(/[^0-9+]/g, '')}">${UI.escapeHtml(cfg.phone)}</a></div>
             </div>
           </div>
 
@@ -8980,7 +9098,7 @@ const Contact = {
             </div>
             <div class="contact-row-body">
               <div class="contact-row-label">Línea de emergencia ambiental · 24/7</div>
-              <div class="contact-row-value"><a href="tel:${cfg.phone_emergency.replace(/[^0-9+]/g, '')}">${cfg.phone_emergency}</a></div>
+              <div class="contact-row-value"><a href="tel:${cfg.phone_emergency.replace(/[^0-9+]/g, '')}">${UI.escapeHtml(cfg.phone_emergency)}</a></div>
             </div>
           </div>
 
@@ -8990,7 +9108,7 @@ const Contact = {
             </div>
             <div class="contact-row-body">
               <div class="contact-row-label">Correo electrónico</div>
-              <div class="contact-row-value"><a href="mailto:${cfg.email}">${cfg.email}</a></div>
+              <div class="contact-row-value"><a href="mailto:${encodeURIComponent(cfg.email)}">${UI.escapeHtml(cfg.email)}</a></div>
             </div>
           </div>
 
@@ -9000,7 +9118,7 @@ const Contact = {
             </div>
             <div class="contact-row-body">
               <div class="contact-row-label">Dirección</div>
-              <div class="contact-row-value">${cfg.address}</div>
+              <div class="contact-row-value">${UI.escapeHtml(cfg.address)}</div>
             </div>
           </div>
 
@@ -9010,13 +9128,13 @@ const Contact = {
             </div>
             <div class="contact-row-body">
               <div class="contact-row-label">Horario de atención</div>
-              <div class="contact-row-value">${cfg.hours}</div>
+              <div class="contact-row-value">${UI.escapeHtml(cfg.hours)}</div>
             </div>
           </div>
 
           <div class="contact-quick-actions">
             <a class="btn btn-primary" href="tel:${cfg.phone.replace(/[^0-9+]/g, '')}">📞 Llamar ahora</a>
-            <a class="btn btn-soft" href="mailto:${cfg.email}">✉ Enviar correo</a>
+            <a class="btn btn-soft" href="mailto:${encodeURIComponent(cfg.email)}">✉ Enviar correo</a>
           </div>
         </div>
 
@@ -9734,7 +9852,9 @@ const Admin = {
     all() { return Persist.get('reports', []); },
     today() {
       const d = new Date().toISOString().slice(0, 10);
-      return this.all().filter(r => r.created_at.slice(0, 10) === d);
+      /* Guard · created_at puede venir null/ausente de una fila migrada
+         manualmente en Postgres → sin esto, .slice tumba todo el dashboard. */
+      return this.all().filter(r => (r.created_at || '').slice(0, 10) === d);
     },
     sinceDays(n) {
       const cutoff = Date.now() - n * 86400000;
@@ -9742,7 +9862,9 @@ const Admin = {
     },
     byBand() {
       const counts = { bajo: 0, medio: 0, alto: 0, critico: 0, extremo: 0 };
-      this.all().forEach(r => { counts[r.band] = (counts[r.band] || 0) + 1; });
+      /* Solo contar bandas conocidas · una banda corrupta no debe crear
+         una clave fuera del set (rompería la suma vs. el donut/topBand). */
+      this.all().forEach(r => { if (Object.prototype.hasOwnProperty.call(counts, r.band)) counts[r.band] += 1; });
       return counts;
     },
     byDelito() {
@@ -9817,7 +9939,7 @@ const Admin = {
         days.push({ key, value: 0, label: d.getDate() + '/' + (d.getMonth() + 1) });
       }
       this.all().forEach(r => {
-        const k = r.created_at.slice(0, 10);
+        const k = (r.created_at || '').slice(0, 10);
         const day = days.find(d => d.key === k);
         if (day) day.value += 1;
       });
@@ -9899,9 +10021,9 @@ const Admin = {
            valor numérico que usamos para escalar la barra. */
         const display = d.valueDisplay != null ? d.valueDisplay : d.value;
         return `<div class="hbar-row">
-          <div class="hbar-label" title="${d.label}">${d.label}</div>
+          <div class="hbar-label" title="${UI.escapeHtml(d.label)}">${UI.escapeHtml(d.label)}</div>
           <div class="hbar-track"><div class="hbar-fill" style="width:${w.toFixed(1)}%;background:${d.color || 'var(--brand)'}"></div></div>
-          <div class="hbar-value">${display}</div>
+          <div class="hbar-value">${UI.escapeHtml(String(display))}</div>
         </div>`;
       }).join('')}</div>`;
     }
@@ -9971,7 +10093,7 @@ const Admin = {
       root.innerHTML = `
         <div class="admin-content-head">
           <div>
-            <div class="muted" style="font-size: 13px; margin-bottom: 4px">${greeting}, ${session ? session.name.split(' ')[0] : 'admin'}</div>
+            <div class="muted" style="font-size: 13px; margin-bottom: 4px">${UI.escapeHtml(greeting)}, ${UI.escapeHtml((session && session.name) ? session.name.split(' ')[0] : 'admin')}</div>
             <h2>Inicio</h2>
             <p>Resumen de la actividad · ${new Date().toLocaleDateString('es-CO', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p>
           </div>
@@ -10418,7 +10540,7 @@ const Admin = {
       const masterEmail = r.master_email;
       const otherEmails = (r.authorities_notified || []).filter(e => e !== masterEmail);
       const probLabels = ['Extensión', 'Reversibilidad', 'Recurrencia', 'Vulnerabilidad', 'Persistencia'];
-      const treePathHtml = (r.tree_path || []).map(h => `<li><span class="mono">${h.node}</span>${h.label ? ' · "' + h.label + '"' : ''}</li>`).join('');
+      const treePathHtml = (r.tree_path || []).map(h => `<li><span class="mono">${UI.escapeHtml(h.node)}</span>${h.label ? ' · "' + UI.escapeHtml(h.label) + '"' : ''}</li>`).join('');
 
       return `
         <div class="drawer-head">
@@ -10489,9 +10611,9 @@ const Admin = {
             ` : ''}
             ${r.location
               ? (r.location.lat
-                  ? `<div class="mono soft" style="font-size: 13px; margin-bottom: 8px">${r.location.lat.toFixed(5)}, ${r.location.lng.toFixed(5)} (${r.location.source})</div>
+                  ? `<div class="mono soft" style="font-size: 13px; margin-bottom: 8px">${r.location.lat.toFixed(5)}, ${r.location.lng.toFixed(5)} (${UI.escapeHtml(r.location.source)})</div>
                      <div class="review-mini-map" id="drawer-mini-map"></div>`
-                  : `<p>${r.location.text || ''} <span class="muted">(${r.location.source})</span></p>`)
+                  : `<p>${UI.escapeHtml(r.location.text || '')} <span class="muted">(${UI.escapeHtml(r.location.source)})</span></p>`)
               : '<p class="muted">Sin ubicación</p>'
             }
           </div>
@@ -10503,10 +10625,10 @@ const Admin = {
                   const src = EvidenceView.thumbSrcSync(ev);
                   const pathAttr = ev.path ? ' data-ev-path="' + ev.path + '"' : '';
                   const srcAttr  = src ? ' src="' + src + '"' : '';
-                  const title = (ev.name || '') + (ev.description ? ' · ' + ev.description : '');
+                  const title = UI.escapeHtml((ev.name || '') + (ev.description ? ' · ' + ev.description : ''));
                   return '<div class="review-evidence-thumb" title="' + title + '">' +
                     (ev.type === 'image'
-                      ? '<img' + srcAttr + pathAttr + ' alt="' + (ev.name || '') + '">'
+                      ? '<img' + srcAttr + pathAttr + ' alt="' + UI.escapeHtml(ev.name || '') + '">'
                       : '<video' + srcAttr + pathAttr + ' muted controls></video>') +
                     '</div>';
                 }).join('')}</div>
@@ -11159,8 +11281,22 @@ const Admin = {
       });
     },
 
+    /* Serializa una celda CSV de forma segura:
+       - Neutraliza CSV injection: Excel/Sheets ejecutan como fórmula las
+         celdas que empiezan con = + - @ (o tab/CR). Prefijamos con ' para
+         forzar texto. Vector real: un denunciante pone =HYPERLINK(...) en
+         la descripción/dirección y el admin abre el CSV.
+       - Entrecomilla SIEMPRE y duplica comillas internas (maneja comas,
+         saltos de línea y comillas sin romper el parseo). */
+    csvCell(v) {
+      let s = (v === null || v === undefined) ? '' : String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    },
+
     download(format) {
       const reports = Admin.Stats.all();
+      const cell = Admin.export.csvCell;
       let content, filename, mime;
       if (format === 'csv') {
         const headers = ['radicado', 'created_at', 'delitos', 'severity', 'probability', 'score', 'band', 'lat', 'lng', 'departamento', 'municipio', 'location_text', 'is_anonymous', 'user_id', 'evidence_count', 'authorities_count', 'status'];
@@ -11170,11 +11306,11 @@ const Admin = {
           r.location && r.location.lat || '', r.location && r.location.lng || '',
           (r.location && r.location.department || ''),
           (r.location && r.location.municipio || ''),
-          (r.location && r.location.text || '').replace(/"/g, '""'),
+          (r.location && r.location.text || ''),
           r.is_anonymous, r.user_id || '',
           (r.evidence || []).length, (r.authorities_notified || []).length, r.status
         ]);
-        content = [headers.join(','), ...rows.map(r => r.map(c => typeof c === 'string' && c.includes(',') ? `"${c}"` : c).join(','))].join('\n');
+        content = [headers.map(cell).join(','), ...rows.map(r => r.map(cell).join(','))].join('\n');
         filename = `Eco-Complaint_denuncias_${new Date().toISOString().slice(0, 10)}.csv`;
         mime = 'text/csv';
       } else if (format === 'json') {
@@ -11186,7 +11322,7 @@ const Admin = {
         const log = Persist.get('audit_log', []);
         const headers = ['log_id', 'timestamp', 'user_id', 'action', 'entity', 'entity_id'];
         const rows = log.map(e => [e.log_id, e.timestamp, e.user_id || '', e.action, e.entity, e.entity_id || '']);
-        content = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+        content = [headers.map(cell).join(','), ...rows.map(r => r.map(cell).join(','))].join('\n');
         filename = `Eco-Complaint_audit_${new Date().toISOString().slice(0, 10)}.csv`;
         mime = 'text/csv';
       }
@@ -11270,9 +11406,9 @@ const Admin = {
                     return `
                     <tr>
                       <td>${statusPill(m)}</td>
-                      <td class="mono" style="font-size: 12px">${m.to}</td>
-                      <td style="font-size: 13px">${m.subject}</td>
-                      <td class="mono" style="font-size: 12px">${m.report_radicado || '—'}</td>
+                      <td class="mono" style="font-size: 12px">${UI.escapeHtml(m.to)}</td>
+                      <td style="font-size: 13px">${UI.escapeHtml(m.subject)}</td>
+                      <td class="mono" style="font-size: 12px">${UI.escapeHtml(m.report_radicado || '—')}</td>
                       <td class="center mono" style="font-size: 12px">${m.attempts || 0}</td>
                       <td style="font-size: 12px">${dateStr}</td>
                       <td>
@@ -11293,16 +11429,16 @@ const Admin = {
         btn.onclick = function() {
           const m = Persist.get('outbox', []).find(function(x) { return x.id === btn.dataset.obView; });
           const errBox = m.last_error
-            ? '<div style="background: var(--alarm-soft); border-left: 3px solid var(--alarm); padding: 10px 14px; border-radius: 4px; color: var(--alarm); font-size: 12px; margin-bottom: 12px"><strong>Último error:</strong> ' + m.last_error + '</div>'
+            ? '<div style="background: var(--alarm-soft); border-left: 3px solid var(--alarm); padding: 10px 14px; border-radius: 4px; color: var(--alarm); font-size: 12px; margin-bottom: 12px"><strong>Último error:</strong> ' + UI.escapeHtml(m.last_error) + '</div>'
             : '';
           Admin.openDrawer(`
             <div class="drawer-head">
-              <div><h3 style="margin: 0">${m.subject}</h3><div class="soft mono" style="font-size: 12px">Para: ${m.to}</div></div>
+              <div><h3 style="margin: 0">${UI.escapeHtml(m.subject)}</h3><div class="soft mono" style="font-size: 12px">Para: ${UI.escapeHtml(m.to)}</div></div>
               <button class="btn btn-ghost btn-sm" id="drawer-close">✕</button>
             </div>
             <div class="drawer-body">
               ${errBox}
-              <pre style="white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; background: var(--bg-subtle); padding: 16px; border-radius: 8px">${m.body}</pre>
+              <pre style="white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; background: var(--bg-subtle); padding: 16px; border-radius: 8px">${UI.escapeHtml(m.body)}</pre>
             </div>
           `);
         };
@@ -11336,10 +11472,11 @@ const Admin = {
         processAll.disabled = true;
         const origTxt = processAll.textContent;
         processAll.textContent = '⏳ Procesando…';
-        const r = await Outbox.processQueue();
+        const r = await Outbox.processQueue({ includeFailed: true });
+        if (r.busy) Toast.show('Ya hay un envío en curso · espera unos segundos', 'error', 4000);
         if (r.sent > 0) Toast.show('✓ ' + r.sent + ' correo(s) enviado(s)');
         if (r.failed > 0) Toast.show('⚠ ' + r.failed + ' fallaron', 'error', 5000);
-        if (r.skipped > 0) Toast.show('⚠ EmailJS no configurado · ' + r.skipped + ' omitidos', 'error', 5000);
+        if (r.skipped > 0 && !EmailService.isConfigured()) Toast.show('⚠ EmailJS no configurado · ' + r.skipped + ' omitidos', 'error', 5000);
         processAll.textContent = origTxt;
         processAll.disabled = false;
         Admin.outbox.render(root);
@@ -11711,6 +11848,10 @@ const Admin = {
   openDrawer(html) {
     const old = document.getElementById('admin-drawer');
     if (old) old.remove();
+    /* Limpiar el listener Esc del drawer anterior antes de reemplazarlo ·
+       si no, abrir un drawer estando otro abierto dejaba el keydown viejo
+       colgado en document (fuga de listener). */
+    if (Admin._drawerEsc) { Admin._drawerEsc(); Admin._drawerEsc = null; }
     const drawer = document.createElement('div');
     drawer.id = 'admin-drawer';
     drawer.className = 'admin-drawer';
@@ -11760,6 +11901,18 @@ const Admin = {
       btn.onclick = async () => {
         const newStatus = btn.dataset.setStatus;
         const fromStatus = report.status;
+        if (newStatus === fromStatus) return;
+        /* Confirmación para el estado terminal · marcar "resuelta" cierra
+           el caso, se registra en bitácora y aparece en el timeline público.
+           Sin confirmación, un click accidental cambiaba el estado oficial. */
+        if (newStatus === 'resolved') {
+          const ok = await Modal.confirm({
+            title: 'Marcar como resuelta',
+            body: 'Vas a marcar la denuncia ' + report.radicado + ' como RESUELTA. Esto queda registrado en la bitácora y en el seguimiento público del radicado. ¿Confirmas?',
+            confirmText: 'Sí, marcar resuelta', cancelText: 'Cancelar'
+          });
+          if (!ok) return;
+        }
         btn.disabled = true;
         try {
           /* ReportsRepo decide localStorage vs Supabase. updated_at lo
@@ -11908,7 +12061,7 @@ const UI = {
     /* Área de usuario */
     const ua = document.getElementById('user-area');
     if (session) {
-      const initials = session.name.split(' ').map(s => s[0]).slice(0, 2).join('').toUpperCase();
+      const initials = (session.name || session.email || '?').split(' ').map(s => s[0]).slice(0, 2).join('').toUpperCase();
       ua.innerHTML = `
         <button class="user-chip" id="user-chip" aria-haspopup="true" aria-expanded="false">
           <span><span class="user-chip-name">${UI.escapeHtml(session.name)}</span><br><span class="user-chip-role">${UI.escapeHtml(session.role)}</span></span>
@@ -12411,7 +12564,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.28.1', step: 'send-robust-local-first' });
+    Audit.log('app_init', 'system', null, { version: '0.29.0', step: 'audit-bugfix-xss-outbox' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12440,12 +12593,14 @@ function init() {
       Router.authReady();
     });
 
-    /* Watchdog · si Auth.restore se cuelga más de 4s (red lenta o SDK
-       que no resuelve), liberamos el router para que rutas protegidas
-       redirijan a login en vez de quedarse en skeleton infinito. */
+    /* Watchdog · si Auth.restore se cuelga (cold start de Supabase puede
+       tardar 10-30s), liberamos el router para no quedar en skeleton
+       infinito. authTimeout() conserva la ruta intencionada para que, si
+       restore llega después, authReady() la recupere (un admin legítimo ya
+       no queda expulsado). Subido a 8s para reducir falsos positivos. */
     setTimeout(function() {
-      if (!Router._authReady) { diag('⚠ Auth.restore timeout · liberando router'); Router.authReady(); }
-    }, 4000);
+      if (!Router._authReady) { diag('⚠ Auth.restore timeout · liberando router'); Router.authTimeout(); }
+    }, 8000);
 
     /* Pipeline backend Supabase · STEP-106:
          wakeup → ConfigRepo.refresh → ReportsRepo.refresh → subscribe Realtime.
@@ -12481,6 +12636,10 @@ function init() {
     Bus.on('auth:login',  function() {
       UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner();
       if (Backend.isSupabase()) {
+        /* Re-traer config del server al iniciar sesión · evita seguir
+           encolando correos a autoridades viejas si otro admin las cambió
+           mientras esta sesión estaba en cache local stale. */
+        ConfigRepo.refresh().catch(function() {});
         ReportsRepo.refresh().then(function(r) {
           if (window.__diag) window.__diag('login → refresh · ' + (r && r.ok ? '✓ ' + r.count + ' reports' : '✗'));
           /* Re-render de la vista actual si depende del cache */
@@ -12497,10 +12656,13 @@ function init() {
     Bus.on('auth:logout', function() {
       UI.updateNav(); UI.updateLandingCTA(); UI.updateGuestBanner();
       /* Al cerrar sesión, el cache puede tener reports privados que el
-         próximo usuario anónimo NO debería ver. Limpiamos y cerramos
-         el canal Realtime asociado al token caducado. */
+         próximo usuario anónimo NO debería ver. Conservamos SOLO los que
+         aún no se sincronizaron al server (_pending_supabase_sync) para no
+         perder denuncias del ciudadano que nunca llegaron a Postgres, y
+         vaciamos el resto. Cerramos el canal Realtime del token caducado. */
       if (Backend.isSupabase()) {
-        Persist.set('reports', []);
+        var pendientes = (Persist.get('reports', []) || []).filter(function(r) { return r && r._pending_supabase_sync; });
+        Persist.set('reports', pendientes);
         ReportsRepo.unsubscribe().catch(function() {});
       }
     });
@@ -12620,6 +12782,77 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.29.0 · auditoría crítica · corrección de bugs · 2026-05-28
+   Auditoría crítica del aplicativo · hallazgos y mitigaciones.
+   Detalle completo en docs/auditoria-bugs-2026-05.md.
+
+   CRÍTICOS:
+   + XSS almacenado (anónimo→admin): se escapaban inconsistentemente
+     los inputs de usuario. Ahora se aplica UI.escapeHtml() en todos
+     los sinks que faltaban: vista /admin/outbox (m.body, m.to,
+     m.subject, m.last_error), detalle de denuncia (location.text,
+     source, evidencia name/desc), Review/SentView (buildSummaryHtml:
+     location.text, ev.name, descripción, correo maestro), Modal.confirm
+     (title/body), Contact (campos de config.contact), hbars (municipio
+     vía Nominatim) y tree_path. La afirmación previa "XSS cubierto"
+     era falsa.
+   + Outbox "fuente de verdad en BD" rota: Outbox.fromServer consultaba
+     la columna inexistente 'ts' (la tabla audit_log usa 'timestamp').
+     Siempre caía a local-fallback → /admin/outbox solo veía el cache
+     del browser local. Corregido a 'timestamp'.
+
+   ALTOS:
+   + Doble envío de notificaciones: processQueue no tenía lock; dos
+     invocaciones solapadas (auto-envío + botón, o dos denuncias)
+     enviaban el mismo correo 2 veces. Añadido lock _processing
+     compartido por processQueue y retry + re-lectura de estado.
+   + Correos atascados en 'sending' para siempre si se cerraba la
+     pestaña a mitad de envío: ahora processQueue recupera huérfanos
+     (sending→pending) al arrancar. "Procesar cola ahora" reintenta
+     también los 'failed' (antes no hacía nada si solo había fallidos).
+   + CSV injection en exportaciones admin: celdas que empiezan con
+     = + - @ se ejecutaban como fórmula en Excel/Sheets. Helper csvCell
+     neutraliza fórmulas y entrecomilla todas las celdas.
+   + Wizard saltable: deep-link a #/denunciar/revision saltándose la
+     probabilidad radicaba denuncias con banda/score undefined y SIN
+     autoridades. Guard en Review.render y Report.send.
+   + Cold-start: el watchdog de 4s expulsaba al admin legítimo si el
+     restore de Supabase tardaba. Ahora authTimeout() conserva la ruta
+     intencionada y authReady() la recupera; watchdog subido a 8s.
+   + Evidencia que se perdía en silencio al llenar la cuota de
+     localStorage: addFile verifica el retorno de Persist.set, revierte
+     y avisa.
+
+   MEDIOS:
+   + Autoridades duplicadas en resultado/comprobante: dedup de correos
+     entre tarjetas (cada banda muestra solo sus correos nuevos).
+   + Latitud 0 (ecuador · Putumayo/Amazonas) se reemplazaba por Bogotá
+     al rehidratar el mapa · ahora se valida con typeof number.
+   + Dashboard crasheaba con created_at null (Stats.today/byDay) o
+     session.name undefined · guards defensivos.
+   + delitos[art] sin guard en PdfGen/Report.send → TypeError · guard.
+   + PDF corrompía emoji/no-Latin1 · helper pdfSafe translitera
+     conservando acentos del español.
+   + Marcar denuncia "resuelta" ahora pide confirmación.
+   + Logout en Supabase ya no borra reports locales _pending_supabase_sync
+     (evita perder denuncias no sincronizadas) · login re-trae config.
+
+   BAJOS:
+   + Probability.compute valida respuestas (1-5 enteros) · un NaN ya no
+     se clasifica silenciosamente como banda BAJA.
+   + audit_log ya no fabrica ip '127.0.0.1' (queda null · honesto).
+   + 404.html maneja /repo sin slash final.
+   + Fuga de listener Esc al reabrir el drawer admin · cleanup previo.
+   + byBand ignora bandas desconocidas · catch silencioso documentado.
+
+   DOCUMENTADO (no reescrito · requiere decisión/arquitectura):
+   - Control de acceso admin client-side (depende de RLS server-side).
+   - Race profunda de escrituras concurrentes a localStorage/Realtime.
+   - Fallback geográfico por bounding-box (falsos positivos en frontera).
+   Ver docs/auditoria-bugs-2026-05.md sección "Pendientes".
+
+   Versión 0.28.1 → 0.29.0 (minor · seguridad + correcciones).
+
    v0.28.1 · envío robusto local-first · 2026-05-27
    Bug reportado · a veces no se envían los reportes, el radicado
    se genera pero NO se registra en ningún lado y la consulta
