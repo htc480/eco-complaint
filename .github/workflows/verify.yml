@@ -1,0 +1,34 @@
+name: Verify
+
+# CI ligero para el prototipo single-file (sin build step ni dependencias).
+# - Compila todos los bloques <script> inline (gate de sintaxis).
+# - Ejecuta el flujo de evidencias end-to-end en modo local:
+#   la evidencia se carga en el radicado, llega al correo y el radicado
+#   es consultable sin filtrar la evidencia (privacy by design).
+
+on:
+  push:
+    branches:
+      - main
+      - 'claude/**'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sintaxis de los scripts inline
+        run: node scripts/check-syntax.mjs
+
+      - name: Flujo de evidencias (carga → correo → consulta por radicado)
+        run: node scripts/verify-evidence-flow.mjs

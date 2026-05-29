@@ -4391,8 +4391,33 @@ const EvidenceRepo = {
     return result;
   },
 
+  /* Decodifica un data URL a Blob SIN usar fetch(). fetch('data:...') viola
+     la CSP `connect-src` (que no incluye 'data:'), por lo que el navegador
+     BLOQUEABA la conversión y la subida de evidencias al bucket fallaba en
+     modo Supabase. Decodificamos el base64 a bytes manualmente con atob.
+     Mantiene la firma async porque los callers usan await. */
   _dataUrlToBlob(dataUrl) {
-    return fetch(dataUrl).then(r => r.blob());
+    return new Promise(function(resolve, reject) {
+      try {
+        var comma = String(dataUrl).indexOf(',');
+        if (comma === -1) throw new Error('data URL inválido');
+        var header = dataUrl.slice(0, comma);
+        var data = dataUrl.slice(comma + 1);
+        var mimeMatch = header.match(/data:([^;,]+)/);
+        var mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+        var bytes;
+        if (/;base64/i.test(header)) {
+          var binary = atob(data);
+          bytes = new Uint8Array(binary.length);
+          for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        } else {
+          var decoded = decodeURIComponent(data);
+          bytes = new Uint8Array(decoded.length);
+          for (var j = 0; j < decoded.length; j++) bytes[j] = decoded.charCodeAt(j);
+        }
+        resolve(new Blob([bytes], { type: mime }));
+      } catch (e) { reject(e); }
+    });
   },
 
   _extFromMime(mime) {
@@ -12564,7 +12589,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.29.0', step: 'audit-bugfix-xss-outbox' });
+    Audit.log('app_init', 'system', null, { version: '0.29.1', step: 'fix-evidence-upload-csp' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12782,6 +12807,27 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.29.1 · fix subida de evidencias + CI de verificación · 2026-05-29
+   Bug reportado · "Error al subir evidencias". La consola mostraba que
+   _dataUrlToBlob hacía fetch('data:...') y la CSP connect-src (que no
+   incluye 'data:') BLOQUEABA la conexión → en modo Supabase la subida
+   de evidencias al bucket fallaba siempre.
+
+   Fix · EvidenceRepo._dataUrlToBlob decodifica el base64 a bytes con
+   atob/Uint8Array (sin fetch), evitando la violación de CSP sin tener
+   que abrir connect-src a 'data:'. Maneja base64 y data URLs
+   porcentaje-codificados.
+
+   CI · primer workflow de GitHub Actions (.github/workflows/verify.yml):
+   + scripts/check-syntax.mjs · compila (sin ejecutar) todos los bloques
+     <script> inline de index.html y 404.html · gate de sintaxis.
+   + scripts/verify-evidence-flow.mjs · carga el JS real en un sandbox vm
+     headless (modo local) y verifica end-to-end: la evidencia se carga
+     en el radicado, llega al correo, y el radicado es consultable sin
+     filtrar la evidencia (incluye guarda anti-regresión del fetch CSP).
+
+   Versión 0.29.0 → 0.29.1 (patch · fix + CI).
+
    v0.29.0 · auditoría crítica · corrección de bugs · 2026-05-28
    Auditoría crítica del aplicativo · hallazgos y mitigaciones.
    Detalle completo en docs/auditoria-bugs-2026-05.md.
