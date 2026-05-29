@@ -130,7 +130,7 @@ function buildSandbox() {
 /* ---- 3 · Cargar el script y exponer los módulos ---- */
 const TRAILER = `
 ;globalThis.__M = { Persist, Store, Bus, Audit, Backend, ReportsRepo, EvidenceRepo,
-  ConfigRepo, Metrics, Authorities, Risk, Report, Outbox, EmailService, GeoLookup, I18n };
+  ConfigRepo, Metrics, Authorities, Risk, Report, Outbox, EmailService, GeoLookup, I18n, PdfGen };
 `;
 
 async function run() {
@@ -223,6 +223,17 @@ async function run() {
   check('upload devuelve ok:false con el error del bucket', !!up && up.ok === false && /bucket not found/i.test(up.error || ''), up && up.error);
   /* Restaurar modo local por si se añaden más tests después */
   M.Backend._isPlaceholder = () => true;
+
+  /* ===== TEST 6 · PdfGen._pdfSafe sanea no-Latin-1 (correos/PDF) ===== */
+  console.log('\n[6] PdfGen._pdfSafe (texto del PDF sin basura no-Latin-1)');
+  const dirty = '✓ xenzu1001@gmail.com  ·  MAESTRO ⚠ — “x” …';
+  const clean = M.PdfGen._pdfSafe(dirty);
+  let over255 = false;
+  for (const ch of clean) if (ch.codePointAt(0) > 255) over255 = true;
+  check('_pdfSafe elimina todo char > Latin-1 (✓, ⚠, …)', !over255, JSON.stringify(clean));
+  check('_pdfSafe conserva el correo intacto', clean.includes('xenzu1001@gmail.com') && clean.includes('MAESTRO'));
+  check('_pdfSafe conserva acentos del español', M.PdfGen._pdfSafe('Prisión áéíóúñ') === 'Prisión áéíóúñ');
+  check('_pdfSafe convierte em-dash a guion', M.PdfGen._pdfSafe('a — b') === 'a - b');
 
   /* ===== Resumen ===== */
   console.log('\n──────────────────────────────────────');

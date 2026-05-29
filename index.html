@@ -6722,10 +6722,15 @@ const Evidence = {
       let uploaded = false;
       try {
         const blob = await EvidenceRepo._dataUrlToBlob(dataUrl);
+        /* Usar el tipo REAL del blob · las imágenes se comprimen a JPEG
+           (compressImage), así que subir con mime/ext del archivo original
+           (p.ej. image/png) guardaba el objeto como .png con bytes JPEG.
+           Ese desajuste hacía que el visor/PDF lo tratara como PNG y fallara. */
+        const realMime = blob.type || file.type;
         const up = await EvidenceRepo.upload(blob, {
           group: 'draft',
-          mime: file.type,
-          ext: EvidenceRepo._extFromMime(file.type)
+          mime: realMime,
+          ext: EvidenceRepo._extFromMime(realMime)
         });
         if (up.ok) {
           evidence.path = up.path;
@@ -8249,6 +8254,22 @@ const QRGen = {
 
 /* === I.16 · PDFGEN · generación de PDF radicado con jsPDF (STEP-006) === */
 const PdfGen = {
+  /* Transliterador para jsPDF · las fuentes built-in (Helvetica/Courier)
+     solo cubren Latin-1 (0-255). Caracteres fuera de ese rango (emoji,
+     flechas, '✓', '⚠', comillas tipográficas, em-dash) NO solo salen como
+     cajas: rompen la codificación de TODA la línea (jsPDF cae a 2 bytes y
+     produce basura con '&'). Conserva acentos del español (Latin-1) y
+     degrada el resto a ASCII o lo descarta. Método (no const local) para
+     poder testearlo en CI · scripts/check-pdf-latin1.mjs lo verifica. */
+  _pdfSafe(s) {
+    return String(s == null ? '' : s)
+      .replace(/[‘’]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/[–—]/g, '-')
+      .replace(/…/g, '...')
+      .replace(/[^\x00-\xFF]/g, '');
+  },
+
   /* Helper local: ajusta una imagen dentro de un cuadro manteniendo proporción */
   fitImage(natW, natH, maxW, maxH) {
     const ratio = Math.min(maxW / natW, maxH / natH);
@@ -8281,7 +8302,29 @@ const PdfGen = {
       return await new Promise(function(resolve) {
         if (!dataUrl) { resolve({ id: ev.id, w: 4, h: 3, dataUrl: null }); return; }
         const img = new Image();
-        img.onload  = function() { resolve({ id: ev.id, w: img.naturalWidth || 4, h: img.naturalHeight || 3, dataUrl: dataUrl }); };
+        img.onload  = function() {
+          const w = img.naturalWidth || 4, h = img.naturalHeight || 3;
+          /* Re-codificar a JPEG vía canvas · normaliza el formato para que
+             jsPDF SIEMPRE pueda embeberla. Antes se pasaba el dataUrl tal
+             cual con formato 'JPEG' hardcodeado y un PNG (o un dataUrl con
+             mime mal etiquetado al venir del bucket) hacía fallar addImage
+             → '[imagen no disponible]'. Aplana transparencias sobre blanco.
+             El src es un dataUrl (inline o convertido de blob), mismo origen,
+             así que el canvas no queda 'tainted' y toDataURL no lanza. */
+          let normalized = dataUrl;
+          try {
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1400 / w, 1);
+            canvas.width  = Math.max(1, Math.round(w * scale));
+            canvas.height = Math.max(1, Math.round(h * scale));
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            normalized = canvas.toDataURL('image/jpeg', 0.82);
+          } catch (e) { /* canvas falló · usar el dataUrl original */ }
+          resolve({ id: ev.id, w: w, h: h, dataUrl: normalized });
+        };
         img.onerror = function() { resolve({ id: ev.id, w: 4, h: 3, dataUrl: dataUrl }); };
         img.src = dataUrl;
       });
@@ -8315,17 +8358,7 @@ const PdfGen = {
     let y = MARGIN;
 
     /* Helpers */
-    /* Transliterador para jsPDF · las fuentes built-in (Helvetica/Courier)
-       solo cubren Latin-1 (0-255). Caracteres fuera de ese rango (emoji,
-       flechas, comillas tipográficas) salían como cajas/basura en el
-       comprobante. Conserva los acentos del español (sí están en Latin-1)
-       y degrada el resto a ASCII o lo descarta. */
-    const pdfSafe = (s) => String(s == null ? '' : s)
-      .replace(/[‘’]/g, "'")
-      .replace(/[“”]/g, '"')
-      .replace(/[–—]/g, '-')
-      .replace(/…/g, '...')
-      .replace(/[^\x00-\xFF]/g, '');
+    const pdfSafe = PdfGen._pdfSafe;   /* sanitiza texto a Latin-1 para jsPDF */
     const setColor = (rgb) => doc.setTextColor(rgb[0], rgb[1], rgb[2]);
     const setFillColor = (rgb) => doc.setFillColor(rgb[0], rgb[1], rgb[2]);
     const COLOR_BRAND = [46, 170, 112];
@@ -8501,7 +8534,7 @@ const PdfGen = {
       doc.text(pdfSafe(d.name || ('Artículo ' + art)), MARGIN + 25, y + 2);
       setColor(COLOR_SOFT);
       doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
-      doc.text(`${pdfSafe(d.cat || '—')} · Severidad ${d.sev || '?'}/5 · Prisión ${d.prision || '—'} · Multa ${d.multa || '—'}`, MARGIN + 25, y + 6);
+      doc.text(pdfSafe(`${d.cat || '—'} · Severidad ${d.sev || '?'}/5 · Prisión ${d.prision || '—'} · Multa ${d.multa || '—'}`), MARGIN + 25, y + 6);
       y += 11;
     });
     y += 2;
@@ -8600,11 +8633,22 @@ const PdfGen = {
 
         /* Imagen · usa dataUrl resuelto (legacy inline o fetched de Storage) */
         const resolvedDataUrl = (imageDims[ev.id] && imageDims[ev.id].dataUrl) || ev.dataUrl;
-        try {
-          if (!resolvedDataUrl) throw new Error('no dataUrl');
-          doc.addImage(resolvedDataUrl, 'JPEG', imgX, y, fit.w, fit.h);
-        } catch (err) {
-          /* Fallback si la imagen falla */
+        /* Detectar el formato real del dataUrl en vez de asumir 'JPEG'.
+           Tras loadImageDims el dataUrl ya viene normalizado a JPEG, pero
+           el fallback (|| ev.dataUrl) puede ser PNG · si addImage falla,
+           reintentamos con el formato alterno antes de rendirnos. */
+        let drawn = false;
+        if (resolvedDataUrl) {
+          const primary = /^data:image\/png/i.test(resolvedDataUrl) ? 'PNG' : 'JPEG';
+          const alt = primary === 'PNG' ? 'JPEG' : 'PNG';
+          try { doc.addImage(resolvedDataUrl, primary, imgX, y, fit.w, fit.h); drawn = true; }
+          catch (err) {
+            try { doc.addImage(resolvedDataUrl, alt, imgX, y, fit.w, fit.h); drawn = true; }
+            catch (e2) { console.warn('[PdfGen] addImage falló para', ev.id, e2 && e2.message || e2); }
+          }
+        }
+        if (!drawn) {
+          /* Fallback visual si no hay imagen renderizable */
           setFillColor(COLOR_LINE);
           doc.rect(imgX, y, fit.w, fit.h, 'F');
           setColor(COLOR_SOFT);
@@ -8638,7 +8682,7 @@ const PdfGen = {
       doc.roundedRect(MARGIN, y, CONTENT_W, 10, 1, 1, 'F');
       setColor([139, 102, 20]);
       doc.setFont('helvetica', 'bold'); doc.setFontSize(8);
-      doc.text(`⚠ Este radicado incluye ${videoEvidence.length} video(s) que no se pueden embeber en el PDF.`, MARGIN + 3, y + 4);
+      doc.text(pdfSafe(`Este radicado incluye ${videoEvidence.length} video(s) que no se pueden embeber en el PDF.`), MARGIN + 3, y + 4);
       setColor(COLOR_SOFT);
       doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
       doc.text('Solicítelos al correo maestro: radicacion@Eco-Complaint.demo.co', MARGIN + 3, y + 8);
@@ -8662,14 +8706,17 @@ const PdfGen = {
       doc.roundedRect(MARGIN, y - 3, CONTENT_W, 5.5, 1, 1, 'F');
       setColor(COLOR_DEEP);
       doc.setFont('courier', 'bold'); doc.setFontSize(8);
-      doc.text(`✓ ${masterEmail}  ·  MAESTRO`, MARGIN + 2, y);
+      /* pdfSafe · el '✓' (U+2713) NO está en Latin-1 y rompía la
+         codificación de toda la línea en jsPDF (salía basura con '&').
+         Se elimina el check (el fondo verde ya distingue al maestro). */
+      doc.text(pdfSafe(`${masterEmail}  ·  MAESTRO`), MARGIN + 2, y);
       y += 5;
     }
     others.forEach(email => {
       checkPageBreak(6);
       setColor(COLOR_TEXT);
       doc.setFont('courier', 'normal'); doc.setFontSize(8);
-      doc.text(`✓  ${email}`, MARGIN + 2, y);
+      doc.text(pdfSafe(String(email)), MARGIN + 2, y);
       y += 5;
     });
 
@@ -12613,7 +12660,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.29.2', step: 'evidence-bucket-fallback' });
+    Audit.log('app_init', 'system', null, { version: '0.29.3', step: 'pdf-image-and-latin1-fixes' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12831,6 +12878,41 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.29.3 · fixes del PDF del radicado · imagen + texto · 2026-05-29
+   Dos bugs reportados sobre el PDF del comprobante:
+
+   1) "[imagen no disponible]" / la evidencia no carga en el PDF.
+      Causa · PdfGen hacía addImage(dataUrl, 'JPEG') con formato fijo. La
+      evidencia era PNG (o un objeto del bucket guardado como .png con
+      bytes JPEG → Content-Type image/png), y jsPDF fallaba al decodificar.
+      Fix:
+      + loadImageDims re-codifica cada imagen a JPEG limpio vía canvas
+        (normaliza PNG/mime mal etiquetado, aplana transparencias). jsPDF
+        siempre recibe un JPEG válido.
+      + La galería detecta el formato real del dataUrl y reintenta con el
+        alterno antes de mostrar el placeholder.
+      + addFile sube con el tipo REAL del blob (las imágenes se comprimen a
+        JPEG), no el del archivo original · evita guardar .png con bytes
+        JPEG en el bucket.
+
+   2) "AUTORIDADES NOTIFICADAS" salía con basura llena de '&' en el PDF.
+      Causa · la sección renderizaba '✓ correo' y '⚠ ...' con doc.text. El
+      '✓' (U+2713) y '⚠' (U+26A0) NO están en Latin-1; jsPDF caía a una
+      codificación de 2 bytes y corrompía TODA la línea (el "'" inicial era
+      el byte alto de '✓'=0x27). Faltaba sanitizar esas líneas.
+      Fix:
+      + pdfSafe promovido a método PdfGen._pdfSafe (reutilizable/testeable).
+      + Aplicado a la sección de autoridades (sin '✓'), al aviso de video
+        (sin '⚠') y a los defaults '—' de la ficha de delitos.
+
+   CI:
+   + scripts/check-pdf-latin1.mjs · lint que falla si algún doc.text tiene
+     un carácter > Latin-1 sin pasar por pdfSafe (evita la regresión '&').
+   + verify-evidence-flow.mjs · test unitario de _pdfSafe (elimina ✓/⚠/…,
+     conserva acentos y el correo, em-dash → guion). 20 checks.
+
+   Versión 0.29.2 → 0.29.3 (patch).
+
    v0.29.2 · evidencia resiliente a bucket inexistente · 2026-05-29
    Bug reportado · "No se pudo subir, bucket not found" (400 en
    storage/v1/object/evidencias/...). El bucket "evidencias" no existe
