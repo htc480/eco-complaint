@@ -206,6 +206,24 @@ async function run() {
   check('la consulta pública NO filtra el dataUrl de la evidencia', !projJson.includes('base64'));
   check('la consulta pública NO filtra la descripción del denunciante', !projJson.includes('vierte residuos'));
 
+  /* ===== TEST 5 · bucket inexistente NO bloquea (fallback inline) ===== */
+  console.log('\n[5] Subida con "Bucket not found" → no bloquea (fallback)');
+  /* Simular modo Supabase con un cliente cuyo Storage responde
+     "Bucket not found" (el error reportado). EvidenceRepo.upload debe
+     devolver { ok:false } SIN lanzar, para que addFile caiga al fallback
+     inline y la denuncia siga su curso. */
+  M.Backend._isPlaceholder = () => false;
+  M.Backend.client = async () => ({
+    storage: { from: () => ({ upload: async () => ({ error: { message: 'Bucket not found' } }) }) }
+  });
+  let up = null, upErr = null;
+  try { up = await M.EvidenceRepo.upload(new Blob(['x']), { group: 'draft', mime: 'image/png', ext: 'png' }); }
+  catch (e) { upErr = e; }
+  check('upload no lanza ante bucket inexistente', !upErr, upErr && (upErr.message || String(upErr)));
+  check('upload devuelve ok:false con el error del bucket', !!up && up.ok === false && /bucket not found/i.test(up.error || ''), up && up.error);
+  /* Restaurar modo local por si se añaden más tests después */
+  M.Backend._isPlaceholder = () => true;
+
   /* ===== Resumen ===== */
   console.log('\n──────────────────────────────────────');
   console.log(`Resultado: ${passed} OK · ${failures.length} fallos`);

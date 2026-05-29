@@ -6717,21 +6717,45 @@ const Evidence = {
       description: '', timestamp: new Date().toISOString()
     };
     if (Backend.isSupabase()) {
-      /* Sube al bucket. El blob se reconstruye desde el dataUrl
-         comprimido para que las imágenes mantengan el tamaño reducido
-         tras la compresión cliente; videos van tal cual. */
-      const blob = await EvidenceRepo._dataUrlToBlob(dataUrl);
-      const up = await EvidenceRepo.upload(blob, {
-        group: 'draft',
-        mime: file.type,
-        ext: EvidenceRepo._extFromMime(file.type)
-      });
-      if (!up.ok) throw { msg: 'No se pudo subir: ' + up.error };
-      evidence.path = up.path;
-      /* Cachea localmente el dataUrl SOLO para preview durante el flujo;
-         no se persiste cuando enviemos a Supabase porque Report.send
-         sustituye el evidence al insertar. */
-      evidence._previewDataUrl = dataUrl;
+      /* Sube al bucket privado. El blob se reconstruye desde el dataUrl
+         comprimido para que las imágenes mantengan el tamaño reducido. */
+      let uploaded = false;
+      try {
+        const blob = await EvidenceRepo._dataUrlToBlob(dataUrl);
+        const up = await EvidenceRepo.upload(blob, {
+          group: 'draft',
+          mime: file.type,
+          ext: EvidenceRepo._extFromMime(file.type)
+        });
+        if (up.ok) {
+          evidence.path = up.path;
+          /* dataUrl cacheado SOLO para preview durante el flujo · no se
+             persiste al enviar si hay path. */
+          evidence._previewDataUrl = dataUrl;
+          uploaded = true;
+        } else {
+          const bucketMissing = /bucket not found|not found|does not exist/i.test(up.error || '');
+          console.warn('[Evidence] subida al bucket falló (' + up.error + ') · fallback a evidencia inline.'
+            + (bucketMissing ? ' El bucket "evidencias" no existe · ejecuta docs/fase-2-storage-setup.sql en Supabase.' : ''));
+          if (typeof Toast !== 'undefined') {
+            Toast.show(bucketMissing
+              ? '⚠ Almacenamiento en la nube no configurado · la evidencia se adjunta localmente. El administrador debe crear el bucket "evidencias".'
+              : '⚠ No se pudo subir al bucket (' + up.error + ') · la evidencia se adjunta localmente.',
+              'error', 6000);
+          }
+        }
+      } catch (e) {
+        console.warn('[Evidence] subida lanzó · fallback inline:', (e && (e.msg || e.message)) || e);
+        if (typeof Toast !== 'undefined') Toast.show('⚠ Error al subir la evidencia · se adjunta localmente.', 'error', 6000);
+      }
+      /* Fallback robusto · si la subida no fue posible (bucket inexistente,
+         RLS, red), guardamos la evidencia inline (base64) como en modo
+         local para NO bloquear la denuncia. Se envía igual; queda marcada
+         con _storage_fallback para diagnóstico. */
+      if (!uploaded) {
+        evidence.dataUrl = dataUrl;
+        evidence._storage_fallback = true;
+      }
     } else {
       evidence.dataUrl = dataUrl;
     }
@@ -12589,7 +12613,7 @@ function init() {
     UI.updateNav();                diag('✓ UI.updateNav');
     UI.updateGuestBanner();        diag('✓ UI.updateGuestBanner');
     UI.updateLandingCTA();         diag('✓ UI.updateLandingCTA');
-    Audit.log('app_init', 'system', null, { version: '0.29.1', step: 'fix-evidence-upload-csp' });
+    Audit.log('app_init', 'system', null, { version: '0.29.2', step: 'evidence-bucket-fallback' });
     /* Métrica de boot: tiempo total del init */
     if (typeof Metrics !== 'undefined' && window.performance && performance.timing) {
       const navStart = performance.timing.navigationStart || (Date.now() - 1000);
@@ -12807,6 +12831,31 @@ window.addEventListener('DOMContentLoaded', init);
 /* ============================================================
    CHANGELOG
    ============================================================
+   v0.29.2 · evidencia resiliente a bucket inexistente · 2026-05-29
+   Bug reportado · "No se pudo subir, bucket not found" (400 en
+   storage/v1/object/evidencias/...). El bucket "evidencias" no existe
+   en el proyecto Supabase (falta ejecutar docs/fase-2-storage-setup.sql).
+
+   Antes, addFile lanzaba 'No se pudo subir: Bucket not found' y BLOQUEABA
+   el adjunto · el usuario no podía agregar ninguna evidencia.
+
+   Fix · degradación elegante: si la subida al bucket falla (bucket
+   inexistente, RLS, red), addFile guarda la evidencia INLINE (base64,
+   como en modo local) en vez de bloquear la denuncia, y muestra un toast
+   claro indicando que el administrador debe crear el bucket "evidencias".
+   La denuncia se envía igual; la evidencia queda marcada con
+   _storage_fallback para diagnóstico.
+
+   NOTA OPERATIVA · para tener URLs firmadas reales (en vez de inline), el
+   administrador debe ejecutar docs/fase-2-storage-setup.sql en el SQL
+   Editor de Supabase (crea el bucket privado + policies RLS + config).
+
+   CI · scripts/verify-evidence-flow.mjs añade un test: una subida que
+   responde "Bucket not found" NO lanza (devuelve ok:false), garantizando
+   que addFile cae al fallback en vez de bloquear.
+
+   Versión 0.29.1 → 0.29.2 (patch).
+
    v0.29.1 · fix subida de evidencias + CI de verificación · 2026-05-29
    Bug reportado · "Error al subir evidencias". La consola mostraba que
    _dataUrlToBlob hacía fetch('data:...') y la CSP connect-src (que no
